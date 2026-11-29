@@ -5,6 +5,7 @@
   rxr-core boot                                  first prompt of a shell (called by rxr.zsh)
   rxr-core ui [N|-a]                             backend of `rxr`, `rxr N`, `rxr -a`
   rxr-core resume <ID>                           backend of `rxr resume <ID>`
+  rxr-core config [get K | set K V | unset K]    backend of `rxr config`
   rxr-core gc                                    daily cleanup (started by rxr.zsh)
   rxr-core help | version
 
@@ -30,7 +31,11 @@ Columns (FIELDS):
 
 Talks to rxr.zsh through stdout lines: "H<TAB>text" = add to history,
 "Z<TAB>text" = prefill the command line, "X<TAB>dir<TAB>argv..." = run.
-Everything meant for the human goes to stderr.
+Everything meant for the human goes to stderr, except what `config` prints: its listing
+and values are the answer, so they go to stdout.
+
+Settings: $XDG_CONFIG_HOME/rxr/config, one "key = value" per line, "#" starts a comment.
+A key the file does not set (validly) has its default.
 """
 import contextlib
 import fcntl
@@ -105,7 +110,50 @@ TIME_FMT = '%m-%d %H:%M:%S'
 os.environ['PATH'] = os.environ.get('PATH', '') + ':/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin'
 
 
+# ---------------------------------------------------------------- settings
+
+CONFIG = os.path.join(xdg('XDG_CONFIG_HOME', '.config'), 'rxr', 'config')
+KEYS = {'lang': ('auto', 'en', 'zh')}  # key: allowed values, the first is the default
+
+
+def parse_config(text):
+    """{key: value} of a config file's text: known keys with an allowed value, the last
+    one wins. Anything else (comments, unknown keys, bad values) is ignored."""
+    out = {}
+    for line in text.split('\n'):
+        k, v = config_line(line)
+        if k in KEYS and v in KEYS[k]:
+            out[k] = v
+    return out
+
+
+def config_line(line):
+    """(key, value) of a `key = value` line, (None, None) for a comment, blank or other line."""
+    line = line.split('#', 1)[0]
+    k, eq, v = line.partition('=')
+    return (k.strip(), v.strip()) if eq and k.strip() else (None, None)
+
+
+def read_config():
+    try:
+        with open(CONFIG, encoding='utf-8', errors='replace') as f:
+            return parse_config(f.read(1 << 16))
+    except OSError:
+        return {}  # missing or unreadable: defaults; never get in the way of a hook
+
+
+def setting(key):
+    """(value, source) of a key: source is 'config' or 'default'."""
+    v = read_config().get(key)
+    if v is not None:
+        return v, 'config'
+    return KEYS[key][0], 'default'
+
+
 def _zh():
+    lang = setting('lang')[0]
+    if lang != 'auto':
+        return lang == 'zh'
     for k in ('LC_ALL', 'LC_MESSAGES', 'LANG'):
         v = os.environ.get(k, '')
         if v:
@@ -200,6 +248,23 @@ MSG = {
     'resume.no_dir': ('rxr: no launch directory was recorded; resuming in the current directory: %s',
                       'rxr：没有记到启动目录，就在当前目录接回：%s'),
     'resume.go': ('rxr: resuming %(name)s %(sid)s in %(dir)s', 'rxr：在 %(dir)s 接回 %(name)s %(sid)s'),
+    'config.usage': ('usage: rxr config [get KEY | set KEY VALUE | unset KEY]',
+                     '用法：rxr config [get 键 | set 键 值 | unset 键]'),
+    'config.key': ('rxr: there is no setting %(key)s; settings: %(keys)s',
+                   'rxr：没有 %(key)s 这个设置；可用的设置：%(keys)s'),
+    'config.value': ('rxr: %(key)s cannot be %(value)s; one of: %(values)s',
+                     'rxr：%(key)s 不能设为 %(value)s；可选：%(values)s'),
+    'config.row': ('%(key)s = %(value)s  (%(src)s; one of: %(values)s)',
+                   '%(key)s = %(value)s（%(src)s；可选：%(values)s）'),
+    'src.config': ('from the config file', '来自配置文件'),
+    'src.default': ('default', '默认值'),
+    'config.file': ('Config file: %s', '配置文件：%s'),
+    'config.no_file': ('Config file: %s (not created yet)', '配置文件：%s（还没有创建）'),
+    'config.set': ('rxr: %(key)s = %(value)s, saved in %(file)s', 'rxr：%(key)s = %(value)s，已写进 %(file)s'),
+    'config.same': ('rxr: %(file)s already says %(key)s = %(value)s', 'rxr：%(file)s 里本来就是 %(key)s = %(value)s'),
+    'config.unset': ('rxr: %(key)s removed from %(file)s', 'rxr：已从 %(file)s 删掉 %(key)s'),
+    'config.not_set': ('rxr: %(key)s is not set in %(file)s', 'rxr：%(file)s 里没有设置 %(key)s'),
+    'config.failed': ('rxr: could not change %(file)s: %(why)s', 'rxr：改不了 %(file)s：%(why)s'),
 }
 
 HELP = ('''rxr — resume the agent sessions of Rex panes (Claude Code / agy / Codex)
@@ -210,6 +275,9 @@ HELP = ('''rxr — resume the agent sessions of Rex panes (Claude Code / agy / C
   rxr resume <ID>   resume a session: refuse if it is already running somewhere else;
                     otherwise go back to its launch directory and run the agent's own resume command
                     (claude --resume / codex resume / agy --resume)
+  rxr config        list the settings: value, and whether it comes from the config file or is the default
+  rxr config get KEY | set KEY VALUE | unset KEY
+                    read or change a setting; the only one so far: lang = auto (follow the locale) | en | zh
   rxr -h            show this help
 Lists read like a terminal: oldest on top, newest at the bottom; the newest (#1) sits right above the prompt.
 A session run several times in one pane takes one row; "×N" after it is the count.
@@ -223,7 +291,7 @@ After an unexpected Rex Server restart, the first prompt of the new shell says w
                            they hold a secret show only the program name
 Typed claude --resume / agy -r / agy --resume / agy --conversation / codex resume <ID>
 are recognized as well, without waiting for the agent to report its session.
-Records: %(state)s   Scripts: %(code)s''',
+Records: %(state)s   Scripts: %(code)s   Settings: %(config)s''',
         '''rxr — 接回 Rex 窗格里的 agent 会话（Claude Code / agy / Codex）
 
   rxr               列出这个窗格的记录，并把最新一条 agent 会话的接回命令预填到命令行
@@ -232,6 +300,9 @@ Records: %(state)s   Scripts: %(code)s''',
   rxr resume <ID>   接回会话：先查它是不是已经在别处运行，在运行就拒绝；
                     否则回到启动时的目录，执行 agent 自己的接回命令
                     （claude --resume / codex resume / agy --resume）
+  rxr config        列出设置：当前值，以及它来自配置文件还是默认值
+  rxr config get 键 | set 键 值 | unset 键
+                    读取或修改设置；目前只有一个：lang = auto（跟随系统语言）| en | zh
   rxr -h            显示这段说明
 列表和终端一样旧的在上、新的在下，最新的一条（#1）紧挨着提示符。
 同一个会话在一个窗格里跑过多次只占一行，后面的「×N」是次数。
@@ -244,7 +315,7 @@ Rex Server 意外重启后，新 shell 的第一个提示符上方会按这个�
                          不预填、不写历史；看起来含密钥的命令只显示程序名
 直接敲的 claude --resume / agy -r / agy --resume / agy --conversation / codex resume <ID>
 也会被认出来，不用等 agent 自己报上会话。
-记录在 %(state)s，脚本在 %(code)s。''')
+记录在 %(state)s，脚本在 %(code)s，设置在 %(config)s。''')
 
 
 def t(msg, *args, **kw):
@@ -1456,7 +1527,99 @@ def claim(fields):
 
 def show_help():
     code = os.path.dirname(os.path.realpath(__file__))
-    err(HELP[1 if ZH else 0] % {'state': tilde(STATE) + '/', 'code': tilde(code) + '/'})
+    err(HELP[1 if ZH else 0] % {'state': tilde(STATE) + '/', 'code': tilde(code) + '/', 'config': tilde(CONFIG)})
+
+
+# ---------------------------------------------------------------- config
+
+def config(args):
+    want = {'get': 1, 'set': 2, 'unset': 1}
+    if not args:
+        return config_list()
+    if args[0] not in want or len(args) != 1 + want[args[0]]:
+        err(t('config.usage'))
+        return 2
+    op, key, value = args[0], args[1], (args[2] if args[0] == 'set' else None)
+    if key not in KEYS:
+        err(t('config.key', key=safe(key), keys=', '.join(KEYS)))
+        return 2
+    if op == 'get':
+        print(setting(key)[0])
+        return 0
+    if value is not None and value not in KEYS[key]:
+        err(t('config.value', key=key, value=safe(value), values=' | '.join(KEYS[key])))
+        return 2
+    try:
+        changed = write_config(key, value)
+    except (OSError, ValueError) as e:
+        err(t('config.failed', file=tilde(CONFIG), why=why(e)))
+        return 1
+    global ZH
+    ZH = _zh()  # say it in the language just chosen
+    msg = ('config.set' if changed else 'config.same') if value else ('config.unset' if changed else 'config.not_set')
+    err(t(msg, key=key, value=value, file=tilde(CONFIG)))
+    return 0
+
+
+def config_list():
+    for key, values in KEYS.items():
+        v, src = setting(key)
+        print(t('config.row', key=key, value=v, src=t('src.' + src), values=' | '.join(values)))
+    print(t('config.file' if os.path.isfile(CONFIG) else 'config.no_file', tilde(CONFIG)))
+    return 0
+
+
+def config_text(text, key, value):
+    """text with key set to value, or removed when value is None. The key's first line is
+    replaced in place (its trailing comment kept), its other lines go; every other line,
+    comments included, stays as it is."""
+    out, placed = [], value is None
+    for line in text.split('\n'):
+        if config_line(line)[0] != key:
+            out.append(line)
+        elif not placed:
+            note = line[line.index('#'):] if '#' in line else ''
+            out.append('%s = %s' % (key, value) + ('  ' + note if note else ''))
+            placed = True
+    if not placed:
+        if out[-1] == '':
+            out.pop()  # the text ended with a newline, or was empty
+        out += ['%s = %s' % (key, value), '']
+    return '\n'.join(out)
+
+
+def write_config(key, value):
+    """Set or remove key in the config file: an atomic write through a symlink, keeping the
+    file's mode, creating the directory if needed. False when there is nothing to change."""
+    try:
+        with open(CONFIG, encoding='utf-8') as f:  # strict: never rewrite what was not read right
+            text = f.read()
+    except FileNotFoundError:
+        text = None
+    new = config_text(text or '', key, value)
+    if new == (text or ''):
+        return False
+    real = os.path.realpath(CONFIG)
+    os.makedirs(os.path.dirname(real), exist_ok=True)
+    tmp = '%s.%d.tmp' % (real, os.getpid())
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)  # a new file: as the umask says
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(new)
+        if text is not None:
+            os.chmod(tmp, os.stat(real).st_mode & 0o7777)
+        os.replace(tmp, real)
+    finally:
+        if os.path.lexists(tmp):
+            os.remove(tmp)
+    return True
+
+
+def why(e):
+    """An error without content: class and strerror only."""
+    if isinstance(e, OSError) and e.strerror:
+        return '%s: %s' % (type(e).__name__, e.strerror)
+    return type(e).__name__
 
 
 # ---------------------------------------------------------------- gc
@@ -1512,6 +1675,8 @@ def main(argv):
         return ui(args)
     if cmd == 'resume':
         return resume(args)
+    if cmd == 'config':
+        return config(args)
     if cmd == 'gc':
         return gc()
     if cmd in ('version', '-V', '--version'):

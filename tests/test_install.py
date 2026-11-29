@@ -459,6 +459,29 @@ class Install(unittest.TestCase):
         self.assertIn('将添加', out)
         self.assertIn('演习', out)
 
+    def test_language_from_the_config_file(self):
+        os.makedirs(os.path.dirname(self.sb.config))
+        with open(self.sb.config, 'w') as f:
+            f.write('lang = zh\n')
+        rc, out, err = self.sb.install('--dry-run', env={'LANG': 'en_US.UTF-8'})
+        self.assertIn('将添加', out)
+        empty = os.path.join(self.sb.root, 'empty-config')
+        rc, out, err = self.sb.install('--dry-run', env={'LANG': 'en_US.UTF-8', 'XDG_CONFIG_HOME': empty})
+        self.assertIn('would add', out, 'another XDG_CONFIG_HOME: no setting, the locale')
+
+    def test_uninstall_keeps_the_config_file(self):
+        cfg = self.sb.config
+        self.install()
+        rc, out, err = self.sb.run([os.path.join(self.sb.data, 'rxr-core'), 'config', 'set', 'lang', 'en'])
+        self.assertEqual(rc, 0, err)
+        out = self.install('uninstall')
+        self.assertIn('settings kept: ~/.config/rxr/config', out)
+        with open(cfg) as f:
+            self.assertEqual(f.read(), 'lang = en\n')
+        self.assertEqual(self.snapshot(), self.original)
+        os.remove(cfg)
+        self.assertNotIn('settings kept', self.install('uninstall'), 'no file, nothing to say')
+
     # ------------------------------------------------------------ interpreter pin
 
     def first_line(self):

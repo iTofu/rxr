@@ -542,6 +542,169 @@ class I18n(Base):
         return sorted(re.findall(r'%(?:\(\w+\))?[sd]', s))
 
 
+# ---------------------------------------------------------------- config
+
+class Config(Base):
+    def setUp(self):
+        super().setUp()
+        self.file = self.sb.config  # $XDG_CONFIG_HOME/rxr/config, inside the sandbox
+
+    def write(self, text, path=None):
+        path = path or self.file
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(text)
+
+    def read(self, path=None):
+        with open(path or self.file, encoding='utf-8') as f:
+            return f.read()
+
+    def ok(self, *args, **kw):
+        rc, out, err = self.sb.core('config', *args, **kw)
+        self.assertEqual(rc, 0, err)
+        return out, err
+
+    def test_missing_file(self):
+        out, err = self.ok()
+        self.assertEqual(out, 'lang = auto  (default; one of: auto | en | zh)\n'
+                              'Config file: %s (not created yet)\n' % self.file)
+        self.assertEqual(self.ok('get', 'lang')[0], 'auto\n')
+        self.ok('unset', 'lang')
+        self.assertFalse(os.path.exists(os.path.dirname(self.file)), 'nothing to remove: nothing created')
+
+    def test_set_get_unset_round_trip(self):
+        out, err = self.ok('set', 'lang', 'en')
+        self.assertEqual(out, '', 'set prints nothing on stdout')
+        self.assertIn('lang = en, saved in %s' % self.file, err)
+        self.assertEqual(self.read(), 'lang = en\n')
+        self.assertEqual(self.ok('get', 'lang')[0], 'en\n')
+        self.assertIn('lang = en  (from the config file;', self.ok()[0])
+        before = os.stat(self.file)
+        self.assertIn('already says lang = en', self.ok('set', 'lang', 'en')[1])
+        self.assertEqual(os.stat(self.file).st_ino, before.st_ino, 'no change, no write')
+        self.assertIn('lang = zh，已写进 %s' % self.file, self.ok('set', 'lang', 'zh')[1],
+                      'said in the language just chosen')
+        self.assertEqual(self.read(), 'lang = zh\n')
+        self.assertIn('lang removed from %s' % self.file, self.ok('unset', 'lang')[1])
+        self.assertEqual(self.read(), '', 'the file stays, empty')
+        self.assertEqual(self.ok('get', 'lang')[0], 'auto\n')
+        self.assertIn('is not set', self.ok('unset', 'lang')[1])
+        self.assertEqual(os.listdir(os.path.dirname(self.file)), ['config'], 'no temporary file left')
+
+    def test_invalid_key_value_and_usage(self):
+        for args, needle in ((('set', 'colour', 'x'), 'there is no setting colour; settings: lang'),
+                             (('get', 'colour'), 'there is no setting colour'),
+                             (('unset', 'colour'), 'there is no setting colour'),
+                             (('set', 'lang', 'fr'), 'lang cannot be fr; one of: auto | en | zh'),
+                             (('set', 'lang', 'ZH'), 'lang cannot be ZH'),
+                             (('set', 'lang'), 'usage: rxr config'),
+                             (('get',), 'usage: rxr config'),
+                             (('frob', 'lang'), 'usage: rxr config'),
+                             (('set', 'lang', 'zh', 'extra'), 'usage: rxr config')):
+            rc, out, err = self.sb.core('config', *args)
+            self.assertEqual(rc, 2, args)
+            self.assertIn(needle, err, args)
+            self.assertEqual(out, '', args)
+        self.assertFalse(os.path.exists(os.path.dirname(self.file)), 'a refused set writes nothing')
+
+    def test_comments_and_other_lines_are_kept(self):
+        text = ('# my settings\n\nfuture = 1   # a key of a newer rxr\n'
+                'lang=en   # was English\n  # indented comment\nlang = auto\n')
+        self.write(text)
+        os.chmod(self.file, 0o640)
+        self.assertEqual(self.ok('get', 'lang')[0], 'auto\n', 'the last line of a key wins')
+        self.ok('set', 'lang', 'zh')
+        self.assertEqual(self.read(), '# my settings\n\nfuture = 1   # a key of a newer rxr\n'
+                                      'lang = zh  # was English\n  # indented comment\n')
+        self.assertEqual(os.stat(self.file).st_mode & 0o777, 0o640, 'mode kept')
+        self.ok('unset', 'lang')
+        self.assertEqual(self.read(), '# my settings\n\nfuture = 1   # a key of a newer rxr\n  # indented comment\n')
+        self.write('# no newline at the end')
+        self.ok('set', 'lang', 'en')
+        self.assertEqual(self.read(), '# no newline at the end\nlang = en\n')
+
+    def test_bad_values_in_the_file_are_ignored(self):
+        self.write('lang = fr\nlang\n= zh\n')
+        self.assertEqual(self.ok('get', 'lang')[0], 'auto\n')
+        self.write('lang = zh\nlang = fr\n')
+        self.assertEqual(self.ok('get', 'lang')[0], 'zh\n', 'a bad later line does not undo a good one')
+
+    def test_precedence_config_then_locale(self):
+        en, zh = 'nothing recorded in this pane yet', '这个窗格还没有记录'
+
+        def ui(**env):
+            return self.sb.core('ui', env=env)[2]
+        self.assertIn(en, ui(LANG='en_US.UTF-8'))
+        self.assertIn(zh, ui(LANG='zh_CN.UTF-8'))
+        self.write('lang = zh\n')
+        self.assertIn(zh, ui(LANG='en_US.UTF-8'), 'config over locale')
+        self.assertIn(zh, ui(LANG='en_US.UTF-8', LC_ALL='en_US.UTF-8'))
+        self.assertIn(zh, ui(LANG='en_US.UTF-8', RXR_LANG='en'), 'no environment override')
+        self.write('lang = en\n')
+        self.assertIn(en, ui(LANG='zh_CN.UTF-8'))
+        self.write('lang = auto\n')
+        self.assertIn(zh, ui(LANG='zh_CN.UTF-8'))
+        self.assertIn(en, ui(LANG='en_US.UTF-8'))
+        out, err = self.ok(env={'RXR_LANG': 'zh'})
+        self.assertIn('lang = auto  (from the config file;', out)
+        self.assertNotIn('RXR_', out + err)
+
+    def test_xdg_config_home(self):
+        xdg = os.path.join(self.sb.root, 'cfg')
+        self.file = os.path.join(self.sb.home, '.config', 'rxr', 'config')  # where it is without XDG_CONFIG_HOME
+        self.ok('set', 'lang', 'zh', env={'XDG_CONFIG_HOME': xdg})
+        self.assertEqual(self.read(os.path.join(xdg, 'rxr', 'config')), 'lang = zh\n')
+        self.assertFalse(os.path.exists(self.file))
+        self.assertIn('这个窗格还没有记录', self.sb.core('ui', env={'XDG_CONFIG_HOME': xdg})[2])
+        self.assertIn('nothing recorded', self.sb.core('ui')[2], 'another XDG_CONFIG_HOME, another file')
+        self.ok('set', 'lang', 'en', env={'XDG_CONFIG_HOME': 'relative/dir'})
+        self.assertEqual(self.read(), 'lang = en\n', 'a relative XDG_CONFIG_HOME is ignored: ~/.config')
+        self.ok('set', 'lang', 'zh', env={'XDG_CONFIG_HOME': None})
+        self.assertEqual(self.read(), 'lang = zh\n', 'unset: ~/.config')
+
+    def test_write_goes_through_a_symlink(self):
+        real = os.path.join(self.sb.root, 'dotfiles', 'rxr-config')
+        self.write('# mine\n', real)
+        os.makedirs(os.path.dirname(self.file))
+        os.symlink(real, self.file)
+        self.ok('set', 'lang', 'zh')
+        self.assertTrue(os.path.islink(self.file), 'symlink kept')
+        self.assertEqual(self.read(real), '# mine\nlang = zh\n')
+        self.assertEqual(sorted(os.listdir(os.path.dirname(real))), ['rxr-config'])
+
+    def test_unreadable_file_is_never_rewritten(self):
+        os.makedirs(os.path.dirname(self.file))
+        with open(self.file, 'wb') as f:
+            f.write(b'# \xff\nlang = zh\n')
+        self.assertEqual(self.ok('get', 'lang')[0], 'zh\n', 'reading is lenient')
+        rc, out, err = self.sb.core('config', 'set', 'lang', 'en')
+        self.assertEqual(rc, 1)
+        self.assertIn('改不了 %s：UnicodeDecodeError' % self.file, err, 'the file still says zh')
+        with open(self.file, 'rb') as f:
+            self.assertEqual(f.read(), b'# \xff\nlang = zh\n')
+        os.remove(self.file)
+        os.makedirs(self.file)
+        self.assertEqual(self.ok('get', 'lang')[0], 'auto\n', 'a directory reads as no file')
+        rc, out, err = self.sb.core('config', 'set', 'lang', 'en')
+        self.assertEqual(rc, 1)
+        self.assertIn('IsADirectoryError', err)
+
+    def test_banner_in_chinese_from_config_under_an_english_locale(self):
+        self.write('lang = zh\n')
+        self.sb.transcript(SID_A)
+        self.sb.write_records([row('h%d.1' % DEAD, T1, kind='claude', sid=SID_A, state='run')])
+        rc, out, err = self.sb.core('boot', env={'LANG': 'en_US.UTF-8'})
+        self.assertIn('Rex 重启前，这个窗格在跑', err)
+        self.assertIn('命令已经填好', err)
+        rc, out, err = self.sb.core('help', env={'LANG': 'en_US.UTF-8'})
+        self.assertIn('设置在 %s' % self.file, err)
+
+    def test_hook_works_with_any_config(self):
+        os.makedirs(self.file)  # even an unusable config never stops a hook
+        rc, out, err = self.sb.core('hook', 'agy', 'start', stdin='{}')
+        self.assertEqual((rc, out, err), (0, '{}\n', ''))
+
+
 # ---------------------------------------------------------------- resume
 
 class Resume(Base):
@@ -949,14 +1112,14 @@ class TestEnvironment(unittest.TestCase):
         self.assertTrue(set(os.environ) <= {'PATH', 'TMPDIR', 'HOME', 'TZ'}, sorted(os.environ))
         self.assertEqual(os.environ['HOME'], NOWHERE)
         core = load_core()
-        for name in ('HOME', 'STATE', 'CLAUDE', 'AGY'):
+        for name in ('HOME', 'STATE', 'CLAUDE', 'AGY', 'CONFIG'):
             v = getattr(core, name)
             self.assertTrue(v.startswith(NOWHERE), (name, v))
             self.assertFalse(v == REAL_HOME or v.startswith(REAL_HOME + '/'), name)
         sb = Sandbox()
         try:
             core = load_core(sb)
-            for name in ('HOME', 'STATE', 'CLAUDE', 'AGY'):
+            for name in ('HOME', 'STATE', 'CLAUDE', 'AGY', 'CONFIG'):
                 self.assertTrue(getattr(core, name).startswith(sb.root + '/'), name)
         finally:
             sb.cleanup()

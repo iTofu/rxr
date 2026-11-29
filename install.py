@@ -5,7 +5,8 @@
                                      copy rxr into $XDG_DATA_HOME/rxr, add the ~/.zshrc line
                                      and the hook entries of Claude Code, Codex and agy (each
                                      agent only when it is installed)
-  install.py uninstall [--dry-run]   remove exactly those again (records and backups are kept)
+  install.py uninstall [--dry-run]   remove exactly those again (records, backups and the
+                                     settings in $XDG_CONFIG_HOME/rxr are kept)
 
 The installed rxr-core names its interpreter in its first line: PATH (as given, symlinks
 not followed), default the Python running install.py. Hooks run in a project's directory,
@@ -51,6 +52,7 @@ CLAUDE_DIR = CLAUDE_DIR if CLAUDE_DIR.startswith('/') else os.path.join(HOME, '.
 CLAUDE = os.path.join(CLAUDE_DIR, 'settings.json')
 CODEX = os.path.join(HOME, '.codex', 'hooks.json')
 AGY = os.path.join(HOME, '.gemini', 'config', 'hooks.json')
+CONFIG = os.path.join(xdg('XDG_CONFIG_HOME', '.config'), 'rxr', 'config')  # the user's settings: never touched
 
 
 def load_core():
@@ -85,6 +87,8 @@ MSG = {
                     'Codex：打开 Codex 运行 /hooks，批准 rxr 的条目；批准之前 Codex 不会执行它们。'),
     'kept_state': ('records kept: %s (delete it yourself if you want them gone)',
                    '记录保留在 %s（不想要就自己删掉）'),
+    'kept_config': ('settings kept: %s (your own file; uninstall never touches it)',
+                    '设置保留在 %s（这是你自己的文件，卸载不会动它）'),
     'new_shell': ('Open a new shell in a Rex pane to start recording.', '在 Rex 窗格里新开一个 shell 就开始记录。'),
     'usage': ('usage: install.py [--python PATH] [--dry-run] | install.py uninstall [--dry-run]',
               '用法：install.py [--python 路径] [--dry-run] | install.py uninstall [--dry-run]'),
@@ -612,6 +616,8 @@ def kept(ctx):
         print(t('kept_backups', tilde(BACKUPS) + '/', n))
     if os.path.isdir(STATE):
         print(t('kept_state', tilde(STATE) + '/'))
+    if os.path.lexists(CONFIG):
+        print(t('kept_config', tilde(CONFIG)))
 
 
 def uninstall(ctx):

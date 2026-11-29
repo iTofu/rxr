@@ -345,6 +345,18 @@ eval -- "$buf"
         rc, out, err = self.zsh('source "$RXR_ZSH"; _rxr_apply() { print -r -- called; }; _rxr_boot_check')
         self.assertEqual(out, '')
 
+    def test_config_through_the_rxr_function(self):
+        script = ('source "$RXR_ZSH"; rxr config set lang zh; print -r -- set=$?; rxr config get lang; '
+                  'rxr; rxr config unset lang; rxr config get lang; rxr config set lang fr; print -r -- bad=$?')
+        rc, out, err = self.zsh(script, env={'LANG': 'en_US.UTF-8'})
+        self.assertEqual(out.split('\n')[:2], ['set=0', 'zh'])
+        self.assertIn('rxr：这个窗格还没有记录', err, 'rxr itself speaks Chinese under an English locale')
+        self.assertNotIn('nothing recorded', err)
+        self.assertIn('auto\nbad=2', out)
+        self.assertIn('lang cannot be fr', err)
+        with open(self.sb.config) as f:
+            self.assertEqual(f.read(), '')
+
 
 # Rex's own restore (preview.25+): zsh -ilc '<script>' rex-run <shell> <argv0> <command...>
 # runs the agent's resume command, then execs a shell with the same pid. With rxr.zsh

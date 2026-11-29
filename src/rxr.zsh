@@ -241,6 +241,7 @@ _rxr_gc_maybe() {
 rxr() {
   case ${1-} in
     (resume) _rxr_resume "${@:2}" ;;
+    (config) "$_rxr_bin" config "${@:2}" ;;
     (-h|--help|help) "$_rxr_bin" help ;;
     (-V|--version) "$_rxr_bin" version ;;
     (*) _rxr_apply ui "$@" ;;

@@ -114,9 +114,11 @@ class Sandbox:
             self.env['XDG_CONFIG_HOME'] = os.path.join(self.root, 'xdg', 'config')
             self.state = os.path.join(self.env['XDG_STATE_HOME'], 'rxr')
             self.data = os.path.join(self.env['XDG_DATA_HOME'], 'rxr')
+            self.config = os.path.join(self.env['XDG_CONFIG_HOME'], 'rxr', 'config')
         else:
             self.state = os.path.join(self.home, '.local', 'state', 'rxr')
             self.data = os.path.join(self.home, '.local', 'share', 'rxr')
+            self.config = os.path.join(self.home, '.config', 'rxr', 'config')
         self.fake('rex', FAKE_REX_FAIL)
         self.code = os.path.join(self.root, 'code')  # src/, rxr-core pinned to this Python
         os.makedirs(self.code)
