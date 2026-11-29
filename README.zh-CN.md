@@ -52,10 +52,10 @@ $ rxr resume 3f2a9c1e-…  # claude --resume 3f2a9c1e-…
 | 窗格里跑的 | 记成 | 服务端重启后 |
 | --- | --- | --- |
 | Claude Code、Codex、Antigravity CLI、Copilot CLI、Pi、opencode | 对应的 agent，带会话 ID | 提示里说明会话被打断，并预填接回命令。 |
-| rxr 认得的其他 agent CLI：`aider`、`gemini`、`opencode`、`goose`、`amp`、`crush`、`cursor-agent`、`droid`、`kimi`、`qwen`、`copilot` | 对应的 agent，只记名字，没有会话 ID | 提示里说明它被打断，并列出原命令和目录。不预填。 |
+| rxr 认得的其他 agent CLI：`aider`、`gemini`、`goose`、`amp`、`crush`、`cursor-agent`、`droid`、`kimi`、`qwen` | 对应的 agent，只记名字，没有会话 ID | 提示里说明它被打断，并列出原命令和目录。不预填。 |
 | 其他任何命令 | 普通命令 | 提示里列出最近 3 条，被打断的会标出来。从不预填。 |
 
-按命令的第一个词判断，所以 `npx opencode` 算普通命令。agent 报上自己的会话后（第一行），不管当初敲的是什么，这条记录都变成那个会话。`pi` 不按名字认，因为别的程序也可能叫 `pi`：要等 Pi 报上会话，才算 Pi。
+按命令的第一个词判断，所以 `npx opencode` 算普通命令。agent 报上自己的会话后（第一行），不管当初敲的是什么，这条记录都变成那个会话。`opencode` 和 `copilot` 也按名字认：没报上会话的运行（比如 `copilot -p`）按第二行记。`pi` 不按名字认，因为别的程序也可能叫 `pi`：要等 Pi 报上会话，才算 Pi。
 
 ## 行为
 

@@ -52,10 +52,10 @@ $ rxr resume 3f2a9c1e-…  # claude --resume 3f2a9c1e-…
 | What ran in the pane | Recorded as | After a server restart |
 | --- | --- | --- |
 | Claude Code, Codex, Antigravity CLI, Copilot CLI, Pi, opencode | the agent, with its session ID | The banner says the session was interrupted and the resume command is prefilled. |
-| Other agent CLIs rxr knows: `aider`, `gemini`, `opencode`, `goose`, `amp`, `crush`, `cursor-agent`, `droid`, `kimi`, `qwen`, `copilot` | the agent, by name, without a session ID | The banner says it was interrupted and shows its command and directory. Nothing is prefilled. |
+| Other agent CLIs rxr knows: `aider`, `gemini`, `goose`, `amp`, `crush`, `cursor-agent`, `droid`, `kimi`, `qwen` | the agent, by name, without a session ID | The banner says it was interrupted and shows its command and directory. Nothing is prefilled. |
 | Any other command | a plain command | The banner lists the last 3, interrupted ones marked. Never prefilled. |
 
-The command's first word decides, so `npx opencode` counts as a plain command. An agent that reports its session (the first row) turns the entry into that session whatever was typed. `pi` is not in the list by name, since other programs are called `pi` too: it counts as Pi once Pi reports its session.
+The command's first word decides, so `npx opencode` counts as a plain command. An agent that reports its session (the first row) turns the entry into that session whatever was typed. `opencode` and `copilot` are known by name too: a run of theirs that reports no session, such as `copilot -p`, is recorded as in the second row. `pi` is not known by name, since other programs are called `pi` too: it counts as Pi once Pi reports its session.
 
 ## Behavior
 
