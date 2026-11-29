@@ -1112,14 +1112,14 @@ class TestEnvironment(unittest.TestCase):
         self.assertTrue(set(os.environ) <= {'PATH', 'TMPDIR', 'HOME', 'TZ'}, sorted(os.environ))
         self.assertEqual(os.environ['HOME'], NOWHERE)
         core = load_core()
-        for name in ('HOME', 'STATE', 'CLAUDE', 'AGY', 'CONFIG'):
+        for name in ('HOME', 'STATE', 'CLAUDE', 'AGY', 'COPILOT', 'PI', 'OPENCODE', 'CONFIG'):
             v = getattr(core, name)
             self.assertTrue(v.startswith(NOWHERE), (name, v))
             self.assertFalse(v == REAL_HOME or v.startswith(REAL_HOME + '/'), name)
         sb = Sandbox()
         try:
             core = load_core(sb)
-            for name in ('HOME', 'STATE', 'CLAUDE', 'AGY', 'CONFIG'):
+            for name in ('HOME', 'STATE', 'CLAUDE', 'AGY', 'COPILOT', 'PI', 'OPENCODE', 'CONFIG'):
                 self.assertTrue(getattr(core, name).startswith(sb.root + '/'), name)
         finally:
             sb.cleanup()

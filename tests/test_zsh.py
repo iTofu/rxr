@@ -9,6 +9,8 @@ import unittest
 
 from helpers import BLOCK_A, DEAD, SID_A, SID_C, Sandbox, load_core, row, stand_in
 
+OC = 'ses_0123456789abABCDEFGHIJKLMN'  # an opencode session id
+
 RUN = '''
 source "$RXR_ZSH"
 for c rc in "$@"; do
@@ -152,7 +154,11 @@ print -r -- "$f[4]|$f[5]"
         samples = ['ls -la', 'git log --oneline', 'claude --resume ' + SID_A, 'rxr resume ' + SID_A,
                    'export API_TOKEN=abc123', 'FOO=1 curl -u a:b https://x/' + 'A' * 24,
                    'mysql --password=hunter2', 'echo PassWord', 'ssh-add ~/.ssh/id', 'echo ' + 'b' * 19,
-                   'curl ' + 'A' * 15 + SID_A, 'curl %sBBBBBBBBBB' % SID_A, 'echo %s,%s' % (SID_A, SID_C)]
+                   'opencode -s ' + OC, 'rxr resume %s  # opencode -s %s' % (OC, OC), 'curl ses_' + 'A' * 50,
+                   'curl -H X:ses_' + 'Ab3' * 10, 'curl ' + 'A' * 15 + SID_A, 'curl %sBBBBBBBBBB' % SID_A,
+                   'curl Xses_' + 'a' * 26, 'curl ses_%s_%s' % ('a' * 26, 'b' * 26), 'curl -H X:' + OC,
+                   'x=%s_y' % OC, '%s-%s' % (OC, OC), 'echo %s,%s' % (SID_A, SID_C), 'echo "%s"' % OC,
+                   OC + 'AAAAAAAAAAAAAAAAAAAA', 'echo ' + OC + ' ' + 'c' * 19]
         script = r'''
 source "$RXR_ZSH"
 local -a lines f
@@ -244,6 +250,13 @@ done
         self.assertEqual(out.splitlines(), ['rc=130', 'rc=1'], err)
         self.assertIn('cancelled; nothing resumed', err)
         self.assertNotIn('Traceback', err)
+
+    def test_agents_by_name(self):
+        rc, out, err = self.zsh(RUN, 'copilot --model x', '0', 'opencode', '0', 'pi', '0', '/opt/x/pi -v', '0')
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([r[5] for r in self.sb.read_rows()][-3:], ['opencode', 'cmd', 'cmd'],
+                         'pi is a plain command until Pi itself reports')
+        self.assertEqual(self.sb.read_rows()[0][5], 'copilot')
 
     def test_history_ignore_is_not_recorded(self):
         self.zsh(RUN, 'ls', '0', 'cd /tmp', '0', 'pwd', '0', env={'HISTORY_IGNORE': '(ls|cd *)'})
@@ -344,6 +357,13 @@ eval -- "$buf"
         self.assertEqual(self.sb.read_bytes(), b'')
         rc, out, err = self.zsh('source "$RXR_ZSH"; _rxr_apply() { print -r -- called; }; _rxr_boot_check')
         self.assertEqual(out, '')
+
+    def test_a_typed_copilot_resume_is_that_session(self):
+        rc, out, err = self.zsh(RUN, 'copilot --resume=' + SID_A, '0')
+        r = self.sb.read_rows()[0]
+        self.assertEqual((r[5], r[6]), ('copilot', '-'), 'the shell names it after the program')
+        e = load_core(self.sb).load(self.sb.path())[0]
+        self.assertEqual((e['kind'], e['sid']), ('copilot', SID_A), 'rxr-core reads the id off the line')
 
     def test_config_through_the_rxr_function(self):
         script = ('source "$RXR_ZSH"; rxr config set lang zh; print -r -- set=$?; rxr config get lang; '

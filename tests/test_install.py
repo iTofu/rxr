@@ -145,8 +145,8 @@ class Install(unittest.TestCase):
         try:
             rc, out, err = sb.install()
             self.assertEqual(rc, 0, err)
-            self.assertEqual(out.count('skipped'), 3)
-            for d in ('.claude', '.codex', '.gemini'):
+            self.assertEqual(out.count('skipped'), 6)
+            for d in ('.claude', '.codex', '.gemini', '.copilot', '.pi', '.config/opencode'):
                 self.assertFalse(os.path.exists(os.path.join(sb.home, d)))
             self.assertTrue(os.path.exists(os.path.join(sb.home, '.zshrc')))
         finally:
@@ -583,6 +583,287 @@ class Install(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn('uninstall', out)
         self.assertFalse(os.path.exists(self.sb.data))
+
+
+class NewAgents(unittest.TestCase):
+    """Copilot CLI's hook file, Pi's extension, opencode's TUI plugin: each only where the
+    agent is installed, merged without touching the user's own entries, removed exactly."""
+    TUI = {'$schema': 'https://opencode.ai/tui.json', 'theme': 'x',
+           'plugin': ['oc-plugin-a', ['/home/u/mine.ts', {'k': CANARY}]]}
+
+    def setUp(self):
+        self.sb = Sandbox(xdg=False)
+        h = self.sb.home
+        for d in ('.copilot', '.pi/agent', '.config/opencode'):
+            os.makedirs(os.path.join(h, d))
+        self.copilot = os.path.join(h, '.copilot', 'hooks', 'rxr.json')
+        self.pi = os.path.join(h, '.pi', 'agent', 'extensions', 'rxr.ts')
+        self.tui = os.path.join(h, '.config', 'opencode', 'tui.json')
+        self.oc_v2 = os.path.join(h, '.config', 'opencode', 'plugins', 'rxr', 'tui.ts')
+        self.plugin = os.path.join(self.sb.data, 'rxr-opencode.ts')
+        self.bin = os.path.join(self.sb.data, 'rxr-core')
+        write_json(self.tui, self.TUI)
+        with open(self.tui, 'rb') as f:
+            self.tui_bytes = f.read()
+
+    def tearDown(self):
+        self.sb.cleanup()
+
+    def install(self, *args, env=None):
+        rc, out, err = self.sb.install(*args, env=env)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn(CANARY, out + err, 'config content must never be printed')
+        return out
+
+    def read(self, p):
+        with open(p, encoding='utf-8') as f:
+            return f.read()
+
+    def test_install_idempotent_uninstall_takes_back_its_entries(self):
+        """tui.json comes back byte for byte here because it is already in the form install
+        writes (json.dumps, two-space indent); see test_a_json_file_is_rewritten_in_one_form."""
+        out = self.install('--dry-run')
+        self.assertFalse(os.path.exists(self.copilot) or os.path.exists(self.pi) or os.path.exists(self.oc_v2))
+        self.assertEqual(self.read(self.tui).encode(), self.tui_bytes)
+        self.assertEqual(out.count('would add'), 8, out)  # 3 files, zshrc, copilot, pi, opencode v2 plugin, tui.json
+
+        self.install()
+        hooks = json.loads(self.read(self.copilot))
+        self.assertEqual(hooks, {'version': 1, 'hooks': {
+            'SessionStart': [{'type': 'command', 'bash': '%s hook copilot start' % self.bin, 'timeoutSec': 5}],
+            'SessionEnd': [{'type': 'command', 'bash': '%s hook copilot end' % self.bin, 'timeoutSec': 5}]}})
+        ext = self.read(self.pi)
+        self.assertTrue(ext.startswith('// rxr:'))
+        self.assertIn('const RXR_CORE = %s;' % json.dumps(self.bin), ext)
+        self.assertNotIn('@RXR_CORE@', ext)
+        self.assertIn('const RXR_CORE = %s;' % json.dumps(self.bin), self.read(self.plugin))
+        v2 = self.read(self.oc_v2)
+        self.assertTrue(v2.startswith('// rxr:'))
+        self.assertEqual(v2, self.read(self.plugin))
+        tui = json.loads(self.read(self.tui))
+        self.assertEqual(tui['plugin'], self.TUI['plugin'] + [self.plugin], 'appended, the user\'s stay first')
+        self.assertEqual({k: v for k, v in tui.items() if k != 'plugin'},
+                         {k: v for k, v in self.TUI.items() if k != 'plugin'})
+
+        snap = {p: self.read(p) for p in (self.copilot, self.pi, self.oc_v2, self.tui, self.plugin)}
+        out = self.install()
+        self.assertNotIn('added', out)
+        self.assertNotIn('updated', out)
+        self.assertEqual({p: self.read(p) for p in snap}, snap)
+
+        out = self.install('uninstall', '--dry-run')
+        self.assertTrue(os.path.exists(self.copilot) and os.path.exists(self.pi) and os.path.exists(self.oc_v2))
+        out = self.install('uninstall')
+        self.assertFalse(os.path.exists(self.copilot))
+        self.assertFalse(os.path.exists(os.path.dirname(self.copilot)), 'hooks/ was created by install')
+        self.assertFalse(os.path.exists(self.pi))
+        self.assertFalse(os.path.exists(os.path.dirname(self.pi)))
+        self.assertTrue(os.path.isdir(os.path.join(self.sb.home, '.pi', 'agent')))
+        self.assertFalse(os.path.exists(self.oc_v2))
+        self.assertFalse(os.path.exists(os.path.dirname(self.oc_v2)), 'plugins/rxr/ was created by install')
+        self.assertFalse(os.path.exists(os.path.dirname(os.path.dirname(self.oc_v2))), 'plugins/ was created by install')
+        self.assertTrue(os.path.isdir(os.path.join(self.sb.home, '.config', 'opencode')))
+        with open(self.tui, 'rb') as f:
+            self.assertEqual(f.read(), self.tui_bytes, 'tui.json as before')
+        self.assertFalse(os.path.exists(self.sb.data))
+
+    def test_a_json_file_is_rewritten_in_one_form(self):
+        """Install and uninstall write a JSON config back as json.dumps(indent=2) does: the
+        same keys, values and order, but not the user's own spacing."""
+        compact = json.dumps(self.TUI, separators=(',', ':'))
+        with open(self.tui, 'w') as f:
+            f.write(compact)
+        self.install()
+        self.install('uninstall')
+        after = self.read(self.tui)
+        self.assertEqual(json.loads(after), self.TUI)
+        self.assertEqual(list(json.loads(after)), list(self.TUI), 'key order kept')
+        self.assertEqual(after, json.dumps(self.TUI, indent=2), 'reformatted; no newline was added')
+
+    def test_an_explicit_empty_plugin_list_stays(self):
+        write_json(self.tui, {'theme': 'x', 'plugin': []})
+        with open(self.tui, 'rb') as f:
+            before = f.read()
+        self.install()
+        self.assertEqual(json.loads(self.read(self.tui))['plugin'], [self.plugin])
+        self.install('uninstall')
+        with open(self.tui, 'rb') as f:
+            self.assertEqual(f.read(), before, 'the user\'s "plugin": [] is theirs')
+        write_json(self.tui, {'theme': 'x'})
+        self.install()
+        self.install('uninstall')
+        self.assertEqual(json.loads(self.read(self.tui)), {'theme': 'x'}, 'a key install added goes again')
+
+    def test_existing_dirs_and_other_files_stay(self):
+        other = os.path.join(self.sb.home, '.copilot', 'hooks', 'mine.json')
+        write_json(other, {'version': 1, 'hooks': {'sessionStart': [{'bash': 'echo ' + CANARY}]}})
+        theirs = os.path.join(self.sb.home, '.pi', 'agent', 'extensions', 'theirs.ts')
+        os.makedirs(os.path.dirname(theirs))
+        open(theirs, 'w').close()
+        self.install()
+        self.install('uninstall')
+        self.assertTrue(os.path.isfile(other) and os.path.isfile(theirs))
+
+    def test_a_file_rxr_did_not_write_is_left_alone(self):
+        os.makedirs(os.path.dirname(self.pi))
+        with open(self.pi, 'w') as f:
+            f.write('export default () => {} // ' + CANARY)
+        os.makedirs(os.path.dirname(self.oc_v2))
+        with open(self.oc_v2, 'w') as f:
+            f.write('export default { id: "mine", setup() {} } // ' + CANARY)
+        rc, out, err = self.sb.install()
+        self.assertNotIn(CANARY, out + err)
+        self.assertEqual(len([ln for ln in out.splitlines() if 'not a file rxr wrote' in ln]), 2, out)
+        self.assertIn(CANARY, self.read(self.pi))
+        self.assertIn(CANARY, self.read(self.oc_v2))
+        foreign = os.path.join(os.path.dirname(self.copilot), 'rxr.json')
+        write_json(foreign, {'version': 1, 'hooks': {'sessionStart': [{'bash': 'echo ' + CANARY}]}})
+        rc, out, err = self.sb.install('uninstall')
+        self.assertEqual((rc, err), (0, ''), 'nothing of rxr in them: no reason to fail')
+        self.assertNotIn(CANARY, out)
+        self.assertEqual(len([ln for ln in out.splitlines() if 'not a file rxr wrote' in ln]), 3, out)
+        self.assertIn(CANARY, self.read(self.pi))
+        self.assertIn(CANARY, self.read(self.oc_v2))
+        self.assertIn(CANARY, self.read(foreign))
+        self.assertFalse(os.path.exists(self.sb.data), 'the code goes')
+
+    def test_a_moved_install_is_followed(self):
+        self.install()
+        env = {'XDG_DATA_HOME': os.path.join(self.sb.root, 'elsewhere')}
+        out = self.install(env=env)
+        moved = os.path.join(self.sb.root, 'elsewhere', 'rxr')
+        self.assertEqual(json.loads(self.read(self.tui))['plugin'],
+                         self.TUI['plugin'] + [os.path.join(moved, 'rxr-opencode.ts')], 'same slot, one entry')
+        self.assertIn(json.dumps(os.path.join(moved, 'rxr-core')), self.read(self.oc_v2))
+        self.assertIn(json.dumps(os.path.join(moved, 'rxr-core')), self.read(self.pi))
+        self.assertIn(os.path.join(moved, 'rxr-core') + ' hook copilot start', self.read(self.copilot))
+
+    def test_missing_agents_are_skipped_quietly(self):
+        sb = Sandbox(xdg=False)
+        try:
+            rc, out, err = sb.install()
+            self.assertEqual((rc, err), (0, ''))
+            for d in ('.copilot', '.pi', '.config/opencode'):
+                self.assertFalse(os.path.exists(os.path.join(sb.home, d)))
+        finally:
+            sb.cleanup()
+
+    def test_agent_dirs_from_the_environment(self):
+        """COPILOT_HOME, PI_CODING_AGENT_DIR and OPENCODE_CONFIG_DIR at install; uninstall
+        finds them in the manifest even when its environment no longer says so."""
+        sb = Sandbox(xdg=False)
+        try:
+            cop, pi, oc = (os.path.join(sb.root, d) for d in ('cop', 'pi-agent', 'oc'))
+            for d in (cop, pi, oc):
+                os.makedirs(d)
+            write_json(os.path.join(oc, 'tui.json'), {'theme': 'x'})
+            env = {'COPILOT_HOME': cop, 'PI_CODING_AGENT_DIR': pi, 'OPENCODE_CONFIG_DIR': oc}
+            rc, out, err = sb.install(env=env)
+            self.assertEqual(rc, 0, err)
+            self.assertTrue(os.path.isfile(os.path.join(cop, 'hooks', 'rxr.json')))
+            self.assertTrue(os.path.isfile(os.path.join(pi, 'extensions', 'rxr.ts')))
+            self.assertTrue(os.path.isfile(os.path.join(oc, 'plugins', 'rxr', 'tui.ts')))
+            with open(os.path.join(oc, 'tui.json')) as f:
+                self.assertEqual(json.load(f)['plugin'], [os.path.join(sb.data, 'rxr-opencode.ts')])
+            self.assertFalse(os.path.exists(os.path.join(sb.home, '.config', 'opencode')))
+            with open(os.path.join(sb.state, 'install-manifest.json')) as f:
+                self.assertEqual(json.load(f)['homes'], {'copilot': [cop], 'pi': [pi], 'opencode': [oc]})
+            rc, out, err = sb.install('uninstall', env={'OPENCODE_CONFIG_DIR': os.path.join(sb.root, 'other-oc')})
+            self.assertEqual(rc, 0, err)
+            self.assertFalse(os.path.exists(os.path.join(cop, 'hooks')))
+            self.assertFalse(os.path.exists(os.path.join(pi, 'extensions')))
+            self.assertFalse(os.path.exists(os.path.join(oc, 'plugins')))
+            with open(os.path.join(oc, 'tui.json')) as f:
+                self.assertEqual(json.load(f), {'theme': 'x'})
+            self.assertFalse(os.path.exists(sb.data))
+            self.assertFalse(os.path.exists(os.path.join(sb.state, 'install-manifest.json')))
+        finally:
+            sb.cleanup()
+
+    def test_tui_jsonc(self):
+        os.remove(self.tui)
+        jsonc = self.tui + 'c'
+        write_json(jsonc, {'theme': 'x'})
+        self.install()
+        self.assertFalse(os.path.exists(self.tui), 'the only config file is the one edited')
+        self.assertEqual(json.loads(self.read(jsonc))['plugin'], [self.plugin])
+        with open(jsonc, 'w') as f:
+            f.write('{\n  // a comment ' + CANARY + '\n  "theme": "x"\n}\n')
+        rc, out, err = self.sb.install()
+        self.assertIn('not valid JSON', out)
+        self.assertNotIn(CANARY, out + err)
+        self.assertIn('// a comment', self.read(jsonc), 'left alone')
+
+    def test_uninstall_deletes_a_tui_json_install_created(self):
+        os.remove(self.tui)
+        self.install()
+        self.assertEqual(json.loads(self.read(self.tui)), {'plugin': [self.plugin]})
+        self.assertTrue(os.path.isfile(self.oc_v2))
+        self.install('uninstall')
+        self.assertFalse(os.path.exists(self.tui))
+        self.assertFalse(os.path.exists(self.oc_v2))
+
+    def test_opencode_v2_with_cli_json_and_tui_jsonc(self):
+        """Migrated v2 layout (cli.json + tui.jsonc): installs plugins/rxr/tui.ts and keeps
+        tui.jsonc updated without touching cli.json; uninstall cleans both."""
+        os.remove(self.tui)
+        oc = os.path.dirname(self.tui)
+        cli = os.path.join(oc, 'cli.json')
+        jsonc = self.tui + 'c'
+        cli_raw = '{\n  // user comment\n  "theme": "opencode"\n}\n'
+        with open(cli, 'w') as f:
+            f.write(cli_raw)
+        write_json(jsonc, {'plugin': ['./herdr-tui-session.js']})
+
+        self.install()
+        self.assertEqual(self.read(cli), cli_raw, 'cli.json is never touched')
+        self.assertTrue(os.path.isfile(self.oc_v2))
+        self.assertEqual(json.loads(self.read(jsonc))['plugin'], ['./herdr-tui-session.js', self.plugin])
+        self.assertFalse(os.path.exists(self.tui))
+
+        out = self.install()  # idempotent
+        self.assertNotIn('added', out)
+        self.assertNotIn('updated', out)
+
+        self.install('uninstall')
+        self.assertEqual(self.read(cli), cli_raw, 'cli.json stays untouched on uninstall')
+        self.assertFalse(os.path.exists(self.oc_v2))
+        self.assertFalse(os.path.exists(os.path.join(oc, 'plugins')))
+        self.assertEqual(json.loads(self.read(jsonc)), {'plugin': ['./herdr-tui-session.js']})
+
+    def test_opencode_pure_v2_skips_creating_tui_json_but_uninstall_cleans_any(self):
+        """Pure v2 layout (cli.json only): install writes plugins/rxr/tui.ts and creates no
+        tui.json; uninstall always cleans tui.json(c) if one exists."""
+        os.remove(self.tui)
+        oc = os.path.dirname(self.tui)
+        cli = os.path.join(oc, 'cli.json')
+        cli_raw = '{"theme": "opencode"}\n'
+        with open(cli, 'w') as f:
+            f.write(cli_raw)
+
+        self.install()
+        self.assertTrue(os.path.isfile(self.oc_v2))
+        self.assertFalse(os.path.exists(self.tui), 'pure v2 does not create an unused tui.json')
+        self.assertEqual(self.read(cli), cli_raw)
+
+        # Even when cli.json is present, uninstall is not gated and cleans any tui.json entry.
+        write_json(self.tui, {'plugin': ['other', self.plugin]})
+        self.install('uninstall')
+        self.assertFalse(os.path.exists(self.oc_v2))
+        self.assertFalse(os.path.exists(os.path.join(oc, 'plugins')))
+        self.assertEqual(json.loads(self.read(self.tui)), {'plugin': ['other']})
+        self.assertEqual(self.read(cli), cli_raw)
+
+    def test_opencode_existing_plugins_dir_kept_on_uninstall(self):
+        """Uninstall deletes plugins/rxr/, and only deletes plugins/ if install created it."""
+        plugins_dir = os.path.join(os.path.dirname(self.tui), 'plugins')
+        os.makedirs(plugins_dir)
+        self.install()
+        self.assertTrue(os.path.isfile(self.oc_v2))
+        self.install('uninstall')
+        self.assertFalse(os.path.exists(self.oc_v2))
+        self.assertFalse(os.path.exists(os.path.dirname(self.oc_v2)), 'plugins/rxr/ was created by install')
+        self.assertTrue(os.path.isdir(plugins_dir), 'pre-existing plugins/ stays even when empty')
 
 
 if __name__ == '__main__':

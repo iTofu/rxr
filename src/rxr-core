@@ -1,7 +1,8 @@
 #!/usr/bin/env -S python3 -IB
 """rxr-core: remember which agent session runs in which Rex pane.
 
-  rxr-core hook <claude|codex|agy> <start|end>   agent hook (reads hook JSON on stdin)
+  rxr-core hook <agent> <start|end>              agent hook (reads hook JSON on stdin); agent:
+                                                 claude | codex | agy | copilot | pi | opencode
   rxr-core boot                                  first prompt of a shell (called by rxr.zsh)
   rxr-core ui [N|-a]                             backend of `rxr`, `rxr N`, `rxr -a`
   rxr-core resume <ID>                           backend of `rxr resume <ID>`
@@ -20,7 +21,7 @@ Columns (FIELDS):
   t0 t1  start / last update, Unix time in whole seconds
   state  run | exit | sig (killed by a signal) | unk (agent with no reliable end event)
   code   exit status, "r:<reason>" from an agent's end hook, "-" when unknown
-  kind   cmd, or the agent: claude | codex | agy | another agent's name
+  kind   cmd, or the agent: claude | codex | agy | copilot | pi | opencode | another agent's name
   sid    session id, "-" when none
   spid   pid of the shell that ran it      apid  pid of the agent, "-" when none
   cwd    launch directory                  lcwd  Claude's last directory
@@ -70,20 +71,25 @@ KEEP_CLOSED = 90 * 86400
 # n = how many times this pane ran it (merged rows, see merge()); it is the last column,
 # so lines written without it stay valid with n = 1
 FIELDS = 'key t0 t1 state code kind sid spid apid cwd lcwd flags cmd n'.split()
-NAMES = {'claude': 'Claude Code', 'codex': 'Codex', 'agy': 'agy'}
-SHORT = {'claude': 'Claude', 'agy': 'agy', 'codex': 'Codex'}
+NAMES = {'claude': 'Claude Code', 'codex': 'Codex', 'agy': 'agy', 'copilot': 'Copilot CLI', 'pi': 'Pi',
+         'opencode': 'opencode'}
+SHORT = {'claude': 'Claude', 'agy': 'agy', 'codex': 'Codex', 'copilot': 'Copilot', 'pi': 'Pi', 'opencode': 'opencode'}
 # each agent's own resume command; {} is the session id
-NATIVE = {'claude': ['claude', '--resume', '{}'], 'codex': ['codex', 'resume', '{}'], 'agy': ['agy', '--resume', '{}']}
+NATIVE = {'claude': ['claude', '--resume', '{}'], 'codex': ['codex', 'resume', '{}'], 'agy': ['agy', '--resume', '{}'],
+          'copilot': ['copilot', '--resume={}'], 'pi': ['pi', '--session', '{}'], 'opencode': ['opencode', '-s', '{}']}
 SID_RE = re.compile(r'^[0-9A-Za-z][0-9A-Za-z_-]{7,80}$')
-# a session id as the agents write them: a UUID, never a piece of a longer run of letters
-# and digits (rxr.zsh has a copy)
+# a session id as the agents write them: a UUID, or opencode's "ses_" + 26 characters; never
+# a piece of a longer run of letters and digits (rxr.zsh has a copy)
 UUID_RE = re.compile(r'(?<![0-9A-Za-z_])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-'
                      r'[0-9A-Fa-f]{12}(?![0-9A-Za-z])')
+ID_RE = re.compile(UUID_RE.pattern + r'|(?<![0-9A-Za-z_])ses_[0-9A-Za-z]{26}(?![0-9A-Za-z])')
 # resume-by-id flags per --help (agy's -c is --continue, not a resume flag)
-RESUME_FLAGS = {'agy': ('-r', '--resume', '--conversation'), 'claude': ('-r', '--resume')}
+RESUME_FLAGS = {'agy': ('-r', '--resume', '--conversation'), 'claude': ('-r', '--resume'),
+                'copilot': ('-r', '--resume'), 'pi': ('--session',), 'opencode': ('-s', '--session')}
 # a node process runs one of these agents when its script has this name or sits in this
-# package: whole path components, so claude-code-router is not
-NODE_AGENTS = (('claude', 'claude-code'),)
+# package: whole path components, so @github/copilot-language-server or @opencode-ai/sdk are not
+NODE_AGENTS = (('claude', 'claude-code'), ('pi', 'pi-coding-agent'), ('opencode', 'opencode-ai'),
+               ('copilot', '@github/copilot'))
 # node options whose value is the next word (node --help, v22-v26); -e / -p take the script
 # itself, so there is no script file then
 NODE_VALUE_OPTS = frozenset((
@@ -105,6 +111,11 @@ LONG_RUN = re.compile(r'[A-Za-z0-9]{20,}')  # SECRET_RE and LONG_RUN: rxr.zsh ha
 CTL = re.compile('[\x00-\x1f\x7f-\x9f\u2028\u2029]')  # never inside a field (rxr.zsh: _rxr_ctl)
 CLAUDE_VER = re.compile(r'^\d+\.\d+\.\d+$')  # claude's versioned binary name
 AGY = os.path.join(HOME, '.gemini/antigravity-cli')
+COPILOT = os.environ.get('COPILOT_HOME', '')
+COPILOT = COPILOT if COPILOT.startswith('/') else os.path.join(HOME, '.copilot')
+PI = os.environ.get('PI_CODING_AGENT_DIR', '')
+PI = os.path.expanduser(PI) if PI[:1] in ('/', '~') else os.path.join(HOME, '.pi', 'agent')
+OPENCODE = os.path.join(xdg('XDG_DATA_HOME', '.local/share'), 'opencode')
 REX = ['rex', '--autostart=false', '--timeout', '3s']
 TIME_FMT = '%m-%d %H:%M:%S'
 os.environ['PATH'] = os.environ.get('PATH', '') + ':/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin'
@@ -230,8 +241,9 @@ MSG = {
     'resume.ambiguous': ('rxr: %s matches more than one session; give the full ID.',
                          'rxr：%s 对应不止一个会话，请写完整 ID。'),
     'resume.not_found': ('rxr: session %s not found (not in rxr records, nor in the session stores '
-                         'of Claude Code / agy / Codex).',
-                         'rxr：找不到会话 %s（rxr 的记录里没有，Claude Code / agy / Codex 的会话存储里也没有）。'),
+                         'of Claude Code / agy / Codex / Copilot CLI / Pi / opencode).',
+                         'rxr：找不到会话 %s（rxr 的记录里没有，Claude Code / agy / Codex / Copilot CLI / Pi / '
+                         'opencode 的会话存储里也没有）。'),
     'resume.running': ('✗ This session is already running; not resuming it twice.',
                        '✗ 这个会话已经在运行，没有重复接回。'),
     'resume.where': ('  It is running in: %s', '  原窗格是：%s'),
@@ -267,14 +279,14 @@ MSG = {
     'config.failed': ('rxr: could not change %(file)s: %(why)s', 'rxr：改不了 %(file)s：%(why)s'),
 }
 
-HELP = ('''rxr — resume the agent sessions of Rex panes (Claude Code / agy / Codex)
+HELP = ('''rxr — resume the agent sessions of Rex panes (Claude Code / agy / Codex / Copilot CLI / Pi / opencode)
 
   rxr               list this pane's entries and prefill the resume command of its newest agent session
   rxr N             prefill entry N (1 is the newest)
   rxr -a            list the entries of all panes, closed ones included (kept for 90 days)
   rxr resume <ID>   resume a session: refuse if it is already running somewhere else;
                     otherwise go back to its launch directory and run the agent's own resume command
-                    (claude --resume / codex resume / agy --resume)
+                    (claude --resume / codex resume / agy --resume / copilot --resume= / pi --session / opencode -s)
   rxr config        list the settings: value, and whether it comes from the config file or is the default
   rxr config get KEY | set KEY VALUE | unset KEY
                     read or change a setting; the only one so far: lang = auto (follow the locale) | en | zh
@@ -289,17 +301,17 @@ After an unexpected Rex Server restart, the first prompt of the new shell says w
   a plain command        → list the last 3 commands (oldest on top), with one line for an earlier agent
                            session; nothing prefilled, nothing added to history; commands that look like
                            they hold a secret show only the program name
-Typed claude --resume / agy -r / agy --resume / agy --conversation / codex resume <ID>
-are recognized as well, without waiting for the agent to report its session.
+Typed claude --resume / agy -r / agy --resume / agy --conversation / codex resume / copilot --resume /
+pi --session / opencode -s <ID> are recognized as well, without waiting for the agent to report its session.
 Records: %(state)s   Scripts: %(code)s   Settings: %(config)s''',
-        '''rxr — 接回 Rex 窗格里的 agent 会话（Claude Code / agy / Codex）
+        '''rxr — 接回 Rex 窗格里的 agent 会话（Claude Code / agy / Codex / Copilot CLI / Pi / opencode）
 
   rxr               列出这个窗格的记录，并把最新一条 agent 会话的接回命令预填到命令行
   rxr N             预填第 N 条（1 是最新的一条）
   rxr -a            列出所有窗格的记录，包括已经关掉的（保留 90 天）
   rxr resume <ID>   接回会话：先查它是不是已经在别处运行，在运行就拒绝；
                     否则回到启动时的目录，执行 agent 自己的接回命令
-                    （claude --resume / codex resume / agy --resume）
+                    （claude --resume / codex resume / agy --resume / copilot --resume= / pi --session / opencode -s）
   rxr config        列出设置：当前值，以及它来自配置文件还是默认值
   rxr config get 键 | set 键 值 | unset 键
                     读取或修改设置；目前只有一个：lang = auto（跟随系统语言）| en | zh
@@ -313,8 +325,8 @@ Rex Server 意外重启后，新 shell 的第一个提示符上方会按这个�
   最后是 agent，已退出 → 只写进历史；状态不明 → 只提示
   最后是普通命令       → 列出最近的 3 条命令（旧在上、新在下），更早的 agent 会话只提一行，
                          不预填、不写历史；看起来含密钥的命令只显示程序名
-直接敲的 claude --resume / agy -r / agy --resume / agy --conversation / codex resume <ID>
-也会被认出来，不用等 agent 自己报上会话。
+直接敲的 claude --resume / agy -r / agy --resume / agy --conversation / codex resume / copilot --resume /
+pi --session / opencode -s <ID> 也会被认出来，不用等 agent 自己报上会话。
 记录在 %(state)s，脚本在 %(code)s，设置在 %(config)s。''')
 
 
@@ -382,7 +394,8 @@ def load(path):
         n = parts.pop() if len(parts) > 13 and parts[-1].isdigit() else '1'  # no n: rxr.zsh line
         if len(parts) >= 13:
             e = dict(zip(FIELDS, parts[:12]), cmd='\t'.join(parts[12:]), n=n)
-            if e['sid'] == '-':  # a typed `agy -r <id>` etc.: the agent reports it only later
+            if e['sid'] == '-':  # a typed `agy -r <id>`, `copilot --resume=<id>` etc.: the
+                # agent reports it only later. Whatever the shell named the row (cmd, copilot, ...)
                 e['kind'], e['sid'] = native_resume(e['cmd']) or (e['kind'], '-')
             out.append(e)
     return merge(out)
@@ -444,13 +457,13 @@ def native_resume(cmd):
         if kind == 'codex':
             if 'resume' in args:
                 sid = next((x for x in args[args.index('resume') + 1:] if UUID_RE.fullmatch(x)), None)
-        elif '--fork-session' not in args:  # claude: a fork gets a new id
+        elif not {'--fork-session', '--fork'} & set(args):  # claude, opencode: a fork gets a new id
             for i, x in enumerate(args):
                 flag, eq, val = x.partition('=')
                 if flag in RESUME_FLAGS[kind]:
                     sid = val if eq else (args[i + 1] if i + 1 < len(args) else None)
                     break
-        return (kind, sid) if sid and UUID_RE.fullmatch(sid) else None
+        return (kind, sid) if sid and ID_RE.fullmatch(sid) else None
     return None
 
 
@@ -501,7 +514,7 @@ def ps(pid, col):
 def proc(pid):
     """(ppid, comm basename, comm) of pid, or None. macOS gives comm as a path; Linux gives
     the bare name (cut to 15 bytes), so there argv says where the program is. For node,
-    argv says which script it runs (an npm install of Claude Code)."""
+    argv says which script it runs (Pi; npm installs of Claude Code, opencode, Copilot CLI)."""
     out = ps(pid, 'ppid=,comm=')
     if not out:
         return None
@@ -719,7 +732,7 @@ def _hook(agent, event):
     if agent == 'agy':
         sid = data.get('conversationId')
         cwd = data.get('cwd') or (data.get('workspacePaths') or [None])[0]
-    else:
+    else:  # Pi's and opencode's reports (src/rxr-pi.ts, src/rxr-opencode.ts) use these names too
         sid = data.get('session_id')
         cwd = data.get('cwd')
     if not isinstance(sid, str) or not SID_RE.match(sid):
@@ -735,26 +748,67 @@ def _hook(agent, event):
     if event == 'end':
         if agent == 'claude' and data.get('reason') in ('clear', 'resume'):
             return  # same process carries on with another id
-        # by id alone, as the agent may be gone by now. The row is one a start report wrote
-        # after the checks below, or a typed resume (see load()) that never went through
-        # them; such a row is the shell's, so only its t1 (and Claude's lcwd) changes here.
+        # by id alone, as the agent may be gone by now (an extension's report outlives Pi /
+        # opencode). The row is one a start report wrote after the checks below, or a typed
+        # resume (`pi --session <id>`, see load()) that never went through them; such a row
+        # is the shell's, so only its t1 (and Claude's lcwd) changes here.
         return record_end(pane_file(block), agent, sid, data, lcwd)
 
     chain = ancestors(os.getppid())
     idx = next((i for i, (_, c, _) in enumerate(chain) if agent_of(c) == agent), None)
     if idx is None:
         return
-    if any(agent_of(c) for _, c, _ in chain[idx + 1:]):
+    top = idx  # a launcher and its child of the same name are one agent: the launcher
+    while agent in LAUNCHED and top + 1 < len(chain) and agent_of(chain[top + 1][1]) == agent:
+        top += 1
+    if any(agent_of(c) for _, c, _ in chain[top + 1:]):
         return  # nested inside another agent
-    apid = chain[idx][0]  # the process the shell started
-    spid = chain[idx + 1][0] if idx + 1 < len(chain) else '-'
+    apid = chain[top][0]  # the process the shell started
+    spid = chain[top + 1][0] if top + 1 < len(chain) else '-'
     if agent == 'claude':
         sj = read_fields(os.path.join(CLAUDE, 'sessions/%d.json' % apid),
                          ('sessionId', 'kind', 'entrypoint', 'cwd'))
         if sj.get('kind') != 'interactive' or sj.get('entrypoint') != 'cli' or sj.get('sessionId') != sid:
             return  # claude -p / sdk / background
         cwd = sj.get('cwd') or cwd  # launch dir; the hook's cwd is where the session is now
+    elif agent == 'copilot' and not all(copilot_tui(p) for p, _, _ in chain[idx:top + 1]):
+        # copilot -p / --acp / a subcommand, or not on a terminal. Every layer: the session
+        # is the nearest one's, and a TUI's own `copilot -p` child must not count as the TUI
+        return
     record_start(pane_file(block), agent, sid, apid, spid, cwd, lcwd)
+
+
+# agents that run as a launcher and a child of the same name (Copilot CLI's supervisor,
+# opencode's npm wrapper). Not claude or pi: there a same-name parent is another session
+# (nested); not codex, whose same-name processes have other roles (codex_role).
+LAUNCHED = ('copilot', 'opencode')
+# Copilot CLI 1.0.117 --help: what never opens its terminal UI
+COPILOT_BATCH = frozenset(('-p', '--prompt', '--acp'))
+COPILOT_SUBCOMMANDS = frozenset((
+    'app', 'login', 'help', 'init', 'config', 'update', 'version', 'workflow', 'sessions', 'memories',
+    'plugin', 'mcp', 'skill', 'instruction', 'lsp', 'sandbox', 'completion'))
+
+
+def copilot_tui(pid):
+    """The copilot process pid runs the interactive UI on a terminal. Its argv can hold a
+    prompt: it stays in this process, never printed or stored."""
+    f = ps(pid, 'tty=,args=').split(None, 1)
+    if len(f) != 2 or f[0] in ('?', '??', '-'):
+        return False
+    words = f[1].split()
+    i = node_script(words)
+    if os.path.basename(words[0]) == 'node':
+        if not i:
+            return False
+        words = words[i:]  # an npm install: node [options] <script> <args>
+    if len(words) > 1 and words[1] in COPILOT_SUBCOMMANDS:
+        return False
+    for w in words[1:]:
+        if w == '--':
+            break
+        if w.partition('=')[0] in COPILOT_BATCH:
+            return False
+    return True
 
 
 def codex_hook(event, sid, cwd, data):
@@ -936,8 +990,9 @@ def when(ts):
 
 
 def short_id(sid):
-    """What lists show of a session id: its first 8 characters."""
-    return sid[:8]
+    """What lists show of a session id: 8 characters, not counting opencode's "ses_" (the
+    8 after it start with its creation time: the first 4 alone are the same for a while)."""
+    return sid[:12] if sid.startswith('ses_') else sid[:8]
 
 
 def native_argv(kind, sid):
@@ -960,7 +1015,7 @@ def mask(cmd):
     (rxr.zsh already stores such a line as "<program> [hidden]")."""
     if cmd.endswith(' [hidden]') and ' ' not in cmd[:-9]:
         return t('masked', cmd[:-9])
-    if SECRET_RE.search(cmd) or LONG_RUN.search(UUID_RE.sub('', cmd)):
+    if SECRET_RE.search(cmd) or LONG_RUN.search(ID_RE.sub('', cmd)):
         w = words_of(cmd)
         return t('masked', os.path.basename(w[0]) if w else '')
     return cmd
@@ -1046,18 +1101,77 @@ def claude_cwd(sid):
 
 def stored(kind, sid):
     """Whether the agent still has session sid: True, False, or None when it can't be told
-    (codex keeps threads in several stores)."""
+    (codex keeps threads in several stores; an opencode database that can't be read)."""
     if kind == 'claude':
         return bool(claude_transcripts(sid))
     if kind == 'agy':
         return os.path.exists(os.path.join(AGY, 'conversations', sid + '.db'))
     if kind == 'codex':
         return True if codex_files(sid) else None
+    if kind == 'copilot':
+        return os.path.isdir(os.path.join(COPILOT, 'session-state', sid))
+    if kind == 'pi':
+        return bool(pi_files(sid))
+    if kind == 'opencode':
+        return opencode_has(sid)
     return None
 
 
 def transcript_exists(kind, sid):
     return stored(kind, sid) is not False
+
+
+def pi_files(sid):
+    """Pi's session files of sid: <sessions>/--<cwd>--/<time>_<sid>.jsonl, or flat in a
+    session directory chosen by PI_CODING_AGENT_SESSION_DIR or the sessionDir setting."""
+    roots = [os.path.join(PI, 'sessions')]
+    for d in (os.environ.get('PI_CODING_AGENT_SESSION_DIR'),
+              read_fields(os.path.join(PI, 'settings.json'), ('sessionDir',)).get('sessionDir')):
+        if isinstance(d, str) and d[:1] in ('/', '~'):
+            roots.append(os.path.expanduser(d))
+    name = '*_%s.jsonl' % glob.escape(sid)
+    return [p for r in roots for p in glob.glob(os.path.join(glob.escape(r), name))
+            + glob.glob(os.path.join(glob.escape(r), '*', name))]
+
+
+def opencode_dbs():
+    """opencode's databases: $OPENCODE_DB, else opencode.db and the per-channel
+    opencode-<channel>.db of its data directory (opencode 1.x and 2.x)."""
+    db = os.environ.get('OPENCODE_DB', '')
+    if db and db != ':memory:':
+        return [db if db.startswith('/') else os.path.join(OPENCODE, db)]
+    return glob.glob(os.path.join(glob.escape(OPENCODE), 'opencode*.db'))
+
+
+def opencode_has(sid):
+    """Two exact read-only queries per database: which of session_v2 (opencode 2.x) and
+    session (1.x) exist, then whether the session's row is in session_v2 when there, else in
+    session. Nothing else is read. False without any database, None when none of them can be
+    read."""
+    import sqlite3
+    from urllib.parse import quote
+    answers = []
+    for db in opencode_dbs():
+        if not os.path.isfile(db):
+            continue
+        try:
+            con = sqlite3.connect('file:%s?mode=ro' % quote(db, safe='/'), uri=True, timeout=1)
+            try:
+                tables = {r[0] for r in con.execute(
+                    "select name from sqlite_master where type = 'table' and name in ('session_v2', 'session')"
+                )}
+                table = 'session_v2' if 'session_v2' in tables else ('session' if 'session' in tables else None)
+                if table is None:
+                    answers.append(None)
+                else:
+                    answers.append(con.execute('select 1 from %s where id = ?' % table, (sid,)).fetchone() is not None)
+            finally:
+                con.close()
+        except sqlite3.Error:
+            answers.append(None)
+    if True in answers:
+        return True
+    return False if False in answers or not answers else None
 
 
 def codex_files(sid):

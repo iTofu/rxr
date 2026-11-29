@@ -3,8 +3,9 @@
 
   install.py [--python PATH] [--dry-run]
                                      copy rxr into $XDG_DATA_HOME/rxr, add the ~/.zshrc line
-                                     and the hook entries of Claude Code, Codex and agy (each
-                                     agent only when it is installed)
+                                     and the hook entries of Claude Code, Codex and agy, the
+                                     hook file of Copilot CLI, the extension of Pi and the
+                                     plugin of opencode (each agent only when it is installed)
   install.py uninstall [--dry-run]   remove exactly those again (records, backups and the
                                      settings in $XDG_CONFIG_HOME/rxr are kept)
 
@@ -32,7 +33,8 @@ import time
 
 HOME = os.path.expanduser('~')
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'src')
-FILES = (('rxr-core', 0o755), ('rxr.zsh', 0o644))
+FILES = (('rxr-core', 0o755), ('rxr.zsh', 0o644), ('rxr-opencode.ts', 0o644))
+CORE_PATH = b'"@RXR_CORE@"'  # in src/*.ts: becomes the installed rxr-core's path
 MARK = '  # rxr'
 GROUP = 'rxr'  # name of our group in agy's hooks.json
 
@@ -46,12 +48,26 @@ DATA = os.path.join(xdg('XDG_DATA_HOME', '.local/share'), 'rxr')
 STATE = os.path.join(xdg('XDG_STATE_HOME', '.local/state'), 'rxr')
 BIN = os.path.join(DATA, 'rxr-core')
 BACKUPS = os.path.join(STATE, '.backups')
-MANIFEST = os.path.join(STATE, 'install-manifest.json')  # config files and directories install created
+# what install created (config files, directories, opencode's "plugin" key) and the agent
+# directories it wrote to, so uninstall finds them whatever the environment says then
+MANIFEST = os.path.join(STATE, 'install-manifest.json')
 CLAUDE_DIR = os.environ.get('CLAUDE_CONFIG_DIR', '')  # as rxr-core reads it
 CLAUDE_DIR = CLAUDE_DIR if CLAUDE_DIR.startswith('/') else os.path.join(HOME, '.claude')
 CLAUDE = os.path.join(CLAUDE_DIR, 'settings.json')
 CODEX = os.path.join(HOME, '.codex', 'hooks.json')
 AGY = os.path.join(HOME, '.gemini', 'config', 'hooks.json')
+COPILOT_DIR = os.environ.get('COPILOT_HOME', '')  # as rxr-core reads them
+COPILOT_DIR = COPILOT_DIR if COPILOT_DIR.startswith('/') else os.path.join(HOME, '.copilot')
+PI_DIR = os.environ.get('PI_CODING_AGENT_DIR', '')
+PI_DIR = os.path.expanduser(PI_DIR) if PI_DIR[:1] in ('/', '~') else os.path.join(HOME, '.pi', 'agent')
+OPENCODE_DIR = os.environ.get('OPENCODE_CONFIG_DIR', '')
+OPENCODE_DIR = OPENCODE_DIR if OPENCODE_DIR.startswith('/') else os.path.join(xdg('XDG_CONFIG_HOME', '.config'), 'opencode')
+# in those directories: Copilot CLI's hooks/rxr.json, Pi's extensions/rxr.ts (src/rxr-pi.ts,
+# rendered) and opencode 2.x's plugins/rxr/tui.ts (src/rxr-opencode.ts, rendered) are all
+# rxr's; opencode 1.x's tui.json (opencode_tui()) gets one "plugin" entry unless this is a
+# pure 2.x config dir (cli.json present and no tui.json/tui.jsonc)
+HOMES = {'copilot': COPILOT_DIR, 'pi': PI_DIR, 'opencode': OPENCODE_DIR}
+PLUGIN = os.path.join(DATA, 'rxr-opencode.ts')  # what opencode 1.x's tui.json lists
 CONFIG = os.path.join(xdg('XDG_CONFIG_HOME', '.config'), 'rxr', 'config')  # the user's settings: never touched
 
 
@@ -167,7 +183,7 @@ class Ctx:
         self.failed = False
         self.bad = []  # targets that failed or were skipped: rxr entries may be left in them
         self.stamp = time.strftime('%Y%m%d-%H%M%S')
-        self.created, self.dirs = self.load_manifest()
+        self.created, self.dirs, self.keys, self.homes = self.load_manifest()
         self.saved = self.state()
 
     def guard(self, path, fn, *args):
@@ -181,34 +197,40 @@ class Ctx:
             return None
 
     def load_manifest(self):
-        """(config files, directories) install created."""
+        """(config files, directories, files whose opencode "plugin" key install created)
+        install created, and {agent: directories} it wrote to."""
         def paths(v):
             return {p for p in v if isinstance(p, str) and p.startswith('/')} if isinstance(v, list) else set()
         try:
             with open(MANIFEST, encoding='utf-8') as f:
                 d = json.load(f)
-            return paths(d.get('created')), paths(d.get('dirs'))
+            homes = d.get('homes') if isinstance(d.get('homes'), dict) else {}
+            return (paths(d.get('created')), paths(d.get('dirs')), paths(d.get('keys')),
+                    {a: paths(homes.get(a)) for a in HOMES})
         except (OSError, ValueError, AttributeError, TypeError):
-            return set(), set()
+            return set(), set(), set(), {a: set() for a in HOMES}
 
     def state(self):
-        return copy.deepcopy((self.created, self.dirs))
+        return copy.deepcopy((self.created, self.dirs, self.keys, self.homes))
 
     def save_manifest(self):
         if self.dry or self.state() == self.saved:
             return
-        if not self.created and not self.dirs:
+        homes = {a: sorted(v) for a, v in self.homes.items() if v}
+        if not self.created and not self.dirs and not self.keys and not homes:
             if os.path.lexists(MANIFEST):
                 os.remove(MANIFEST)
         else:
             private_dir(STATE)
-            data = json.dumps({'created': sorted(self.created), 'dirs': sorted(self.dirs)}, indent=2) + '\n'
+            data = json.dumps({'created': sorted(self.created), 'dirs': sorted(self.dirs),
+                               'keys': sorted(self.keys), 'homes': homes}, indent=2) + '\n'
             atomic(MANIFEST, data.encode('utf-8'), 0o600)
         self.saved = self.state()
 
     def clear(self):
         """Uninstall went through: nothing of install's is left to remember."""
-        self.created, self.dirs = set(), set()
+        self.created, self.dirs, self.keys = set(), set(), set()
+        self.homes = {a: set() for a in HOMES}
 
     def mkdirs(self, d, mode=0o777):
         """mkdir -p that records each directory it creates, so uninstall can remove it again."""
@@ -283,9 +305,14 @@ def install_code(ctx):
 
 def rendered(name, python):
     """The bytes install puts at DATA/name: the file in src/, except that rxr-core's first
-    line names python (as given) in place of `/usr/bin/env -S python3`, keeping the flags."""
+    line names python (as given) in place of `/usr/bin/env -S python3`, keeping the flags,
+    and that the Pi extension and the opencode plugin name the installed rxr-core."""
     with open(os.path.join(SRC, name), 'rb') as f:
         data = f.read()
+    if name.endswith('.ts'):
+        if CORE_PATH not in data:
+            raise ValueError('no rxr-core placeholder in src/' + name)
+        return data.replace(CORE_PATH, json.dumps(BIN).encode('utf-8'))
     if name != 'rxr-core':
         return data
     first, nl, rest = data.partition(b'\n')
@@ -511,6 +538,93 @@ def agy_ops():
     return add, remove
 
 
+def copilot_hooks():
+    """Copilot CLI's hook file, all rxr's. The Claude Code event names make Copilot send
+    Claude Code's field names (session_id, cwd)."""
+    hooks = {ev: [{'type': 'command', 'bash': hook_cmd('copilot', name), 'timeoutSec': 5}]
+             for ev, name in (('SessionStart', 'start'), ('SessionEnd', 'end'))}
+    return json.dumps({'version': 1, 'hooks': hooks}, indent=2) + '\n'
+
+
+def copilot_mine(raw):
+    """A hook file some rxr wrote: every handler in it is one of ours."""
+    try:
+        hooks = json.loads(raw).get('hooks')
+        hs = [h for v in hooks.values() for h in v]
+    except (ValueError, AttributeError, TypeError):
+        return False
+    return bool(hs) and all(ours(h, 'bash') for h in hs)
+
+
+def pi_extension():
+    return rendered('rxr-pi.ts', None).decode('utf-8')
+
+
+def rxr_ts_mine(raw):  # Pi's extension and opencode's plugin both open with this line
+    return raw.startswith('// rxr:')
+
+
+def opencode_plugin():
+    return rendered('rxr-opencode.ts', None).decode('utf-8')
+
+
+def opencode_v1_tui_needed(home):
+    """On install, touch tui.json(c) unless this is a pure opencode 2.x directory
+    (cli.json exists and neither tui.json nor tui.jsonc exists)."""
+    if os.path.lexists(os.path.join(home, 'tui.json')) or os.path.isfile(os.path.join(home, 'tui.jsonc')):
+        return True
+    return not os.path.lexists(os.path.join(home, 'cli.json'))
+
+
+def opencode_tui(home):
+    """opencode's own tui.json, or its tui.jsonc when that is the only one (read as plain
+    JSON: one with comments is left alone)."""
+    path = os.path.join(home, 'tui.json')
+    alt = os.path.join(home, 'tui.jsonc')
+    return alt if not os.path.lexists(path) and os.path.isfile(alt) else path
+
+
+def opencode_ops(ctx, path):
+    """tui.json's "plugin" list: ours is the entry naming rxr-opencode.ts (as a path or a
+    file: URL, alone or as [spec, options]), wherever rxr lived then. A "plugin" key that
+    only install added goes again with our entry; the user's own, even an empty one, stays."""
+    def mine(item):
+        spec = item[0] if isinstance(item, list) and item else item
+        return isinstance(spec, str) and os.path.basename(spec) == 'rxr-opencode.ts'
+
+    def add(d, log):
+        if 'plugin' not in d:
+            ctx.keys.add(path)
+        plugins = d.setdefault('plugin', [])
+        if not isinstance(plugins, list):
+            raise Shape('plugin')
+        found = [i for i, x in enumerate(plugins) if mine(x)]
+        if [plugins[i] for i in found] == [PLUGIN]:
+            log.append(('present', 'plugin'))
+        elif found:
+            plugins[found[0]] = PLUGIN  # same slot: the order of the user's plugins stays
+            d['plugin'] = [x for i, x in enumerate(plugins) if i == found[0] or not mine(x)]
+            log.append(('update', 'plugin'))
+        else:
+            plugins.append(PLUGIN)
+            log.append(('add', 'plugin'))
+        return d
+
+    def remove(d, log):
+        plugins = d.get('plugin')
+        if not isinstance(plugins, list):
+            return d
+        keep = [x for x in plugins if not mine(x)]
+        if len(keep) != len(plugins):
+            log.append(('remove', 'plugin'))
+            if keep or path not in ctx.keys:
+                d['plugin'] = keep
+            else:
+                del d['plugin']
+        return d
+    return add, remove
+
+
 class Shape(Exception):
     pass
 
@@ -524,6 +638,38 @@ def skip(ctx, path, msg):
     say(path, msg)
     ctx.bad.append(path)
     return []
+
+
+def own_file(ctx, path, home_dir, text, mine, removing):
+    """A file that is all rxr's (Copilot CLI's hook file, Pi's extension, opencode 2.x's
+    plugins/rxr/tui.ts): written whole, deleted on uninstall. One that rxr did not write (mine says so) is left alone."""
+    if not removing and not os.path.isdir(home_dir):
+        say(path, t('skip_missing', tilde(home_dir)))
+        return []
+    raw = read_text(path)
+    if raw is not None and not mine(raw):
+        say(path, t('not_ours'))  # not rxr's, so nothing in it runs rxr: no reason to fail
+        return []
+    if removing:
+        if raw is None:
+            say(path, t('absent'))
+            return []
+        if not ctx.dry:
+            os.remove(path)
+            ctx.created.discard(path)
+        say(path, t('would_remove' if ctx.dry else 'removed'))
+        return [('remove', '')]
+    if raw == text:
+        say(path, t('present'))
+        return [('present', '')]
+    action = 'update' if raw is not None else 'add'
+    if not ctx.dry:
+        if raw is None:
+            ctx.created.add(path)
+        ctx.mkdirs(os.path.dirname(path))
+        atomic(path, text.encode('utf-8'), 0o644)
+    say(path, t(VERBS[action, ctx.dry]))
+    return [(action, '')]
 
 
 def edit_json(ctx, path, tag, home_dir, fn, removing):
@@ -563,10 +709,22 @@ def edit_json(ctx, path, tag, home_dir, fn, removing):
 def configs(ctx, removing):
     """(agent, path, apply): apply(ctx, removing) adds or removes rxr's part of path and
     returns the list of (action, key) it logged. Each agent only where it is installed: its
-    own directory (the last argument) exists."""
+    own directory (the last argument) exists. Copilot CLI, Pi and opencode: on uninstall,
+    also in each directory an earlier install wrote to (the manifest)."""
     def json_target(path, tag, home_dir, ops):
         add, rm = ops
         return lambda ctx, removing: edit_json(ctx, path, tag, home_dir, rm if removing else add, removing)
+
+    def own_target(path, home_dir, text, mine):
+        return lambda ctx, removing: own_file(ctx, path, home_dir, text() if not removing else '', mine, removing)
+
+    def remembered(agent, home, apply):
+        def run(ctx, removing):
+            log = apply(ctx, removing)
+            if log and not removing:
+                ctx.homes[agent].add(home)
+            return log
+        return run
 
     events = (('SessionStart', 'start'), ('SessionEnd', 'end'))
     out = [('claude', CLAUDE, json_target(CLAUDE, 'claude-settings.json', os.path.dirname(CLAUDE),
@@ -575,6 +733,25 @@ def configs(ctx, removing):
                                         claude_like('codex', events))),
            ('agy', AGY, json_target(AGY, 'agy-hooks.json', os.path.join(HOME, '.gemini', 'antigravity-cli'),
                                     agy_ops()))]
+    for agent, now in HOMES.items():
+        homes = [now] + (sorted(ctx.homes[agent] - {now}) if removing else [])
+        for home in homes:
+            if agent == 'copilot':
+                path = os.path.join(home, 'hooks', 'rxr.json')
+                apply = own_target(path, home, copilot_hooks, copilot_mine)
+                out.append((agent, path, remembered(agent, home, apply)))
+            elif agent == 'pi':
+                path = os.path.join(home, 'extensions', 'rxr.ts')
+                apply = own_target(path, home, pi_extension, rxr_ts_mine)
+                out.append((agent, path, remembered(agent, home, apply)))
+            else:
+                v2_path = os.path.join(home, 'plugins', 'rxr', 'tui.ts')
+                v2_apply = own_target(v2_path, home, opencode_plugin, rxr_ts_mine)
+                out.append((agent, v2_path, remembered(agent, home, v2_apply)))
+                if removing or (os.path.isdir(home) and opencode_v1_tui_needed(home)):
+                    path = opencode_tui(home)
+                    apply = json_target(path, 'opencode-tui.json', home, opencode_ops(ctx, path))
+                    out.append((agent, path, remembered(agent, home, apply)))
     return out
 
 

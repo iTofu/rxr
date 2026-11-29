@@ -47,7 +47,8 @@ _rxr_mkdir() {
   (( $#wide )) && zf_chmod 700 $_rxr_dir 2>/dev/null
 }
 
-# Agents worth listing by name until (or without) their own report of a session id.
+# Agents worth listing by name until (or without) their own report of a session id. Not
+# `pi`: other programs have that name too, so a pane's `pi` is Pi only once Pi reports it.
 typeset -ga _rxr_agents=(aider gemini opencode goose amp crush cursor-agent droid kimi qwen copilot)
 
 # Take the pane's lock around a read, change and write of the record, so that rxr-core
@@ -107,10 +108,10 @@ _rxr_preexec() {
   (( ${_rxr_agents[(Ie)${first:t}]} )) && kind=${first:t}
   local cmd=$typed dir=${PWD//[${~_rxr_ctl}]/ }
   # a line that looks like it holds a secret is stored as its program only: the same test
-  # as mask() in rxr-core (SECRET_RE, or LONG_RUN once session ids, UUID_RE, are taken out)
-  # UUID_RE: not part of a longer run of letters and digits (the padding stands for the ends)
+  # as mask() in rxr-core (SECRET_RE, or LONG_RUN once session ids, ID_RE, are taken out)
+  # ID_RE: not part of a longer run of letters and digits (the padding stands for the ends)
   local hex='[0-9A-Fa-f]' bare=" $cmd "
-  local id="(${hex}(#c8)-${hex}(#c4)-${hex}(#c4)-${hex}(#c4)-${hex}(#c12))"
+  local id="(${hex}(#c8)-${hex}(#c4)-${hex}(#c4)-${hex}(#c4)-${hex}(#c12)|ses_[0-9A-Za-z](#c26))"
   while [[ $bare == (#b)(*[^0-9A-Za-z_])${~id}([^0-9A-Za-z]*) ]]; do
     bare=$match[1]$match[3]
   done

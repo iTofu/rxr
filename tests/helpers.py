@@ -6,8 +6,8 @@ on PATH so the real Rex server is never asked anything.
 
 The test process itself runs with an environment cut down to PATH and TMPDIR, and a HOME of
 its own that does not exist (NOWHERE), so that nothing of the developer's (HOME, XDG_*,
-CLAUDE_CONFIG_DIR, REX_BLOCK, TMUX, LANG, ...) reaches rxr-core loaded in-process
-(load_core) either.
+CLAUDE_CONFIG_DIR, COPILOT_HOME, PI_CODING_AGENT_*, OPENCODE_*, REX_BLOCK, TMUX, LANG, ...)
+reaches rxr-core loaded in-process (load_core) either.
 
 Every Python subprocess runs the Python running the tests (`make test PYTHON=...`), never
 whatever `python3` the PATH has: rxr-core and rxr.zsh run from a copy in the sandbox with
@@ -75,7 +75,7 @@ def load_install():
 
 def load_core(sb=None):
     """Import src/rxr-core as a module, without bytecode. Its paths (HOME, STATE, CLAUDE,
-    AGY, ...) come from the sandbox sb's environment, or from NOWHERE."""
+    COPILOT, PI, OPENCODE, ...) come from the sandbox sb's environment, or from NOWHERE."""
     import importlib.machinery
     import importlib.util
     from unittest import mock
