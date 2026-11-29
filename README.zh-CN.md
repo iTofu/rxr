@@ -209,7 +209,7 @@ rxr config unset lang      # 恢复默认
 ## 工作原理
 
 - `rxr.zsh` 注册了 zsh 的 `preexec` 和 `precmd`。命令开始前，把它记为「运行中」写进窗格的记录；提示符回来时，补上退出码。
-- agent 的 hook（以及 Pi 的扩展、opencode 的插件）调用 `rxr-core hook <agent> <start|end>`，给对应条目补上会话 ID、agent 进程和启动目录。只记交互式会话，子 agent 和 `claude -p`、`copilot -p` 这类非交互运行会被跳过。
+- agent 的 hook（以及 Pi 的扩展、opencode 的插件）调用 `rxr-core hook <agent> <start|end>`，给对应条目补上会话 ID、agent 进程和启动目录。只记交互式会话，子 agent 和 `claude -p`、`copilot -p` 这类非交互运行会被跳过。hook 中途放弃时（比如 `ps` 或 `lsof` 超过 3 秒没返回），什么都不记，只在记录目录的 `.hook-log` 里加一行：时间和错误类型，不含会话的任何信息。
 - 窗格靠 Rex 的 `REX_BLOCK` 区分。每个窗格一个小文件 `~/.local/state/rxr/<窗格 ID>`（即 `$XDG_STATE_HOME/rxr`），最多 10 条。普通命令只留最新的 3 条，外加仍在运行的。shell 和 hook 轮流写这个文件，靠旁边的锁文件（`.lock-<窗格 ID>`）排队；等了一两秒还拿不到锁的，照样写。
 - 新 shell 出第一个提示符时，如果写下这个窗格最后一条记录的 shell 已经不在了，rxr 就当作发生了重启，显示上面的提示。
 - 每天一次，`rxr-core gc` 向 Rex 查询哪些窗格还在。已关闭窗格的记录，在 rxr 第一次发现它关闭的 90 天后删除。连不上 Rex 时什么都不删。

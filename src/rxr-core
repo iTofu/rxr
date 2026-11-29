@@ -523,7 +523,8 @@ def ps(pid, col):
     try:
         return subprocess.run(['ps', '-o', col, '-p', str(pid)], capture_output=True,
                               text=True, timeout=3).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as e:
+        note('ps -o %s: %s' % (col, type(e).__name__))
         return ''
 
 
@@ -680,8 +681,12 @@ def codex_tuis(pids):
 
 
 def cwds(pids):
-    """{pid: real working directory}, from lsof."""
-    out = subprocess.run(['lsof', '-a', '-d', 'cwd', '-p', ','.join(map(str, pids)), '-Fn'],
+    """{pid: real working directory}, from lsof. -b: no stat() (on macOS lsof stats every
+    mount point first, and a sleeping external disk or a dead network mount stalls it for
+    seconds); the path comes from the kernel (macOS) or the /proc/<pid>/cwd link (Linux)
+    either way. -w: without it, -b prints a warning per skipped stat() and, on Linux,
+    appends "(stat: ...)" to the name."""
+    out = subprocess.run(['lsof', '-b', '-w', '-a', '-d', 'cwd', '-p', ','.join(map(str, pids)), '-Fn'],
                          capture_output=True, text=True, timeout=3).stdout
     found, pid = {}, None
     for line in out.splitlines():
@@ -734,9 +739,26 @@ def hook(agent, event):
         sys.stdout.flush()
     try:
         _hook(agent, event)
-    except Exception:
-        pass  # never get in the agent's way
+    except Exception as e:
+        note('hook %s %s: %s' % (agent, event, type(e).__name__))  # never get in the agent's way
     return 0
+
+
+def note(what):
+    """One line in $STATE/.hook-log about a hook that gave up, so a missing record is not a
+    mystery. No hook data in it (no ids, paths or argv), only what went wrong. Past 64 KB the
+    log becomes .hook-log.old, replacing the one before. Never raises: it runs in except
+    clauses of the hook."""
+    try:
+        os.makedirs(STATE, mode=0o700, exist_ok=True)
+        log = os.path.join(STATE, '.hook-log')
+        if os.path.isfile(log) and os.path.getsize(log) > 1 << 16:
+            os.replace(log, log + '.old')
+        fd = os.open(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, 'a', encoding='utf-8', errors='replace') as f:
+            f.write('%s %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), CTL.sub(' ', what)))
+    except Exception:
+        pass
 
 
 def _hook(agent, event):

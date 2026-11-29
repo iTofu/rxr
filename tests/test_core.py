@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest import mock
@@ -1264,8 +1265,9 @@ class CodexPane(Base):
                 out = ''.join('%d %s %s\n' % (p, table[p][0], table[p][1])
                               for p in map(int, cmd[4].split(',')) if p in table)
             elif cmd[0] == 'lsof':
+                self.assertTrue({'-b', '-w'} <= set(cmd), 'lsof must not stat() the mount points')
                 out = ''.join('p%d\nfcwd\nn%s\n' % (p, table[p][2])
-                              for p in map(int, cmd[5].split(',')) if p in table)
+                              for p in map(int, cmd[cmd.index('-p') + 1].split(',')) if p in table)
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr='')
 
         def ancestors(pid):
@@ -1360,6 +1362,99 @@ class CodexPane(Base):
         app = [(900, 'zsh', '/bin/zsh'), (650, 'codex', '/Applications/Codex.app/Contents/Resources/codex')]
         self.assertIsNone(self.start(procs, self.a, app), 'a session of the desktop app')
         self.assertEqual(self.start(procs, self.a), BLOCK_A, 'control: from the daemon')
+
+
+# ---------------------------------------------------------------- hook log
+
+class HookLog(Base):
+    """A hook that gives up records nothing, raises nothing, and leaves one line in
+    $STATE/.hook-log: the time and what went wrong, never the hook's data."""
+    LINE = re.compile(r'^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d (.*)$')
+
+    def setUp(self):
+        super().setUp()
+        self.core = load_core(self.sb)
+        self.core.STATE = self.sb.state
+        self.log = os.path.join(self.sb.state, '.hook-log')
+
+    def notes(self):
+        with open(self.log) as f:
+            return [self.LINE.match(ln).group(1) for ln in f.read().splitlines()]
+
+    def test_a_timeout_in_the_codex_hook_is_noted(self):
+        core, cwd = self.core, os.path.join(self.sb.home, 'work')
+        self.sb.write_records([row('501.1', T1, spid=501)], block=BLOCK_A)
+        before = self.sb.read_bytes()
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            if cmd[0] == 'lsof':
+                raise subprocess.TimeoutExpired(cmd, kw.get('timeout'))
+            out = ' 601 /opt/bin/codex\n' if cmd[:2] == ['ps', '-A'] else '601 ttys001 /opt/bin/codex\n'
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr='')
+
+        stdin = io.StringIO(json.dumps({'session_id': SID_C, 'cwd': cwd}))
+        with mock.patch.object(core.subprocess, 'run', run), \
+                mock.patch.object(core, 'ancestors', lambda pid: [(900, 'zsh', '/bin/zsh')]), \
+                mock.patch.object(core.sys, 'platform', 'darwin'), \
+                mock.patch.object(core.sys, 'stdin', stdin):
+            self.assertEqual(core.hook('codex', 'start'), 0)
+        self.assertEqual(calls[-1][0], 'lsof', 'the timeout came from lsof')
+        self.assertEqual(self.notes(), ['hook codex start: TimeoutExpired'], 'no id, path or argv')
+        self.assertEqual(self.sb.read_bytes(), before, 'nothing recorded')
+        self.assertEqual(os.stat(self.log).st_mode & 0o777, 0o600)
+
+    def test_a_ps_timeout_is_noted(self):
+        core = self.core
+
+        def run(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, kw.get('timeout'))
+
+        with mock.patch.object(core.subprocess, 'run', run):
+            self.assertIsNone(core.proc(12345))
+        self.assertEqual(self.notes(), ['ps -o ppid=,comm=: TimeoutExpired'])
+
+    def test_the_log_rotates_past_64_kb(self):
+        os.makedirs(self.sb.state, mode=0o700, exist_ok=True)
+        old = 'x' * 70 + '\n'
+        with open(self.log, 'w') as f:
+            f.write(old * 1000)
+        self.core.note('one')
+        self.core.note('two')
+        self.assertEqual(self.notes(), ['one', 'two'])
+        with open(self.log + '.old') as f:
+            self.assertEqual(f.read(), old * 1000)
+        self.assertFalse(self.core.PANE_RE.fullmatch('.hook-log.old'), 'never read as a record')
+
+    def test_a_note_is_one_line(self):
+        self.core.note('hook codex st\nart')
+        self.assertEqual(self.notes(), ['hook codex st art'])
+
+    def test_a_note_never_raises(self):
+        blocker = os.path.join(self.sb.root, 'file')
+        open(blocker, 'w').close()
+        self.core.STATE = os.path.join(blocker, 'rxr')  # cannot be created
+        self.core.note('x')
+        self.assertFalse(os.path.exists(blocker + '/rxr'))
+        self.core.STATE = self.sb.state
+        self.core.note('bad \udcff byte')  # from argv, not UTF-8
+        self.assertEqual(self.notes(), ['bad ? byte'])
+
+
+# ---------------------------------------------------------------- lsof
+
+class Lsof(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('lsof'), 'no lsof')
+    def test_cwds_of_a_real_process(self):
+        """-b -w leave the answer as it was, on this system's lsof."""
+        core = load_core()
+        d = os.path.realpath(tempfile.mkdtemp(prefix='rxr-test-cwd-', dir='/tmp'))
+        self.addCleanup(shutil.rmtree, d, True)
+        p = subprocess.Popen(stand_in(os.path.join(d, 'agent')), cwd=d)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.assertEqual(core.cwds([p.pid]), {p.pid: d})
 
 
 # ---------------------------------------------------------------- pure helpers
