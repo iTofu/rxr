@@ -4,6 +4,8 @@ Per-pane session history and prefilled resume commands for [Rex](https://www.sup
 
 English | [中文](README.zh-CN.md)
 
+![rxr in a Rex pane: an agent is working, the Rex server restarts, the new shell fills in the resume command, Enter brings the session back](docs/demo/rxr.gif)
+
 When the Rex server restarts (Restart Server, a server update, a crash, or a Mac reboot), your panes and layout come back, but the programs in them do not. On the first prompt back, rxr shows what was running: for an interrupted **Claude Code, Codex, Antigravity CLI (`agy`), Copilot CLI, Pi, or opencode** session, it prefills the resume command; when a pane's last activity was plain shell commands, it lists the last 3 without prefilling. rxr never runs anything by itself — you read the command and press Enter.
 
 Works alongside [Rex's built-in restore](https://www.superlogical.com/rex/docs/features/session-restore): covers agents that don't report OSC 7577 yet, keeps per-pane history, and stays quiet in panes Rex already restored. *(Restarting only the Rex app client keeps your shells alive, so there is nothing to restore.)*
@@ -13,8 +15,6 @@ brew install iTofu/tap/rxr
 rxr setup   # preview first with: rxr setup --dry-run
 ```
 *Requires **zsh** in Rex panes, Python 3.9+, and `rex` on `PATH` (tested on macOS; Linux should work, less tested). [Full install](#install) · [Uninstall](#uninstall)*
-
-![rxr in a Rex pane: an agent is working, the Rex server restarts, the new shell fills in the resume command, Enter brings the session back](docs/demo/rxr.gif)
 
 ## What it looks like
 

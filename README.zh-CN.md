@@ -4,6 +4,8 @@
 
 [English](README.md) | 中文
 
+![rxr 在 Rex 窗格里：agent 正在工作，Rex 服务端重启，新 shell 预填好接回命令，回车接回会话](docs/demo/rxr.gif)
+
 Rex 服务端重启后（Restart Server、服务端更新、崩溃或 Mac 重启），窗格和布局会回来，但里面原本在跑的程序不会。新 shell 出第一个提示符时，rxr 会说明这里之前在跑什么：如果是被打断的 **Claude Code、Codex、Antigravity CLI（`agy`）、Copilot CLI、Pi 或 opencode** 会话，就把接回命令预填到命令行；如果窗格最后跑的是普通命令，就只列出最近 3 条、不预填。rxr 自己不执行任何命令——命令摆在那里，回车由你来按。
 
 与 [Rex 自带的恢复](https://www.superlogical.com/rex/docs/features/session-restore) 互补：覆盖还没上报 OSC 7577 的 agent、按窗格保留历史，且自动跳过 Rex 已经恢复的窗格。*（只重启 Rex App 客户端不会结束你的 shell，也就没有什么要恢复的。）*
@@ -13,8 +15,6 @@ brew install iTofu/tap/rxr
 rxr setup   # 可先预览改动：rxr setup --dry-run
 ```
 *需要 Rex 窗格使用 **zsh**、Python 3.9+ 及 `PATH` 里的 `rex` 命令（在 macOS 上测试过；Linux 应该也能用，但测得少）。[完整安装](#安装) · [卸载](#卸载)*
-
-![rxr 在 Rex 窗格里：agent 正在工作，Rex 服务端重启，新 shell 预填好接回命令，回车接回会话](docs/demo/rxr.gif)
 
 ## 效果
 
