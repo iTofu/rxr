@@ -1,0 +1,22 @@
+# Claude Code
+CLAUDE.local.md
+.claude/*.local.md
+.claude/*.local.json
+.claude/*.lock
+.claude/scratch/
+
+# Agent tooling
+.worktrees/
+.handoff/
+.superpowers/
+
+# Secrets
+.env*
+
+# Python
+__pycache__/
+*.pyc
+
+# Editor / OS
+.vscode/
+.DS_Store
