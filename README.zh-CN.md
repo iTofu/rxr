@@ -1,12 +1,20 @@
 # rxr
 
+[Rex](https://www.superlogical.com/) 服务端重启后的按窗格会话历史与接回命令预填工具——绝不自动执行。
+
 [English](README.md) | 中文
 
+Rex 服务端重启后（Restart Server、服务端更新、崩溃或 Mac 重启），窗格和布局会回来，但里面原本在跑的程序不会。新 shell 出第一个提示符时，rxr 会说明这里之前在跑什么：如果是被打断的 **Claude Code、Codex、Antigravity CLI（`agy`）、Copilot CLI、Pi 或 opencode** 会话，就把接回命令预填到命令行；如果窗格最后跑的是普通命令，就只列出最近 3 条、不预填。rxr 自己不执行任何命令——命令摆在那里，回车由你来按。
+
+与 [Rex 自带的恢复](https://www.superlogical.com/rex/docs/features/session-restore) 互补：覆盖还没上报 OSC 7577 的 agent、按窗格保留历史，且自动跳过 Rex 已经恢复的窗格。*（只重启 Rex App 客户端不会结束你的 shell，也就没有什么要恢复的。）*
+
+```sh
+brew install iTofu/tap/rxr
+rxr setup   # 可先预览改动：rxr setup --dry-run
+```
+*需要 Rex 窗格使用 **zsh**、Python 3.9+ 及 `PATH` 里的 `rex` 命令（在 macOS 上测试过；Linux 应该也能用，但测得少）。[完整安装](#安装) · [卸载](#卸载)*
+
 ![rxr 在 Rex 窗格里：agent 正在工作，Rex 服务端重启，新 shell 预填好接回命令，回车接回会话](docs/demo/rxr.gif)
-
-[Rex](https://www.superlogical.com/) 服务端重启后（Restart Server、服务端更新、崩溃或 Mac 重启），窗格和布局都会回来，但窗格里原本在跑的程序不会。rxr 按窗格记下 [Claude Code](https://claude.com/product/claude-code)、[Codex](https://github.com/openai/codex)、[Antigravity CLI](https://antigravity.google/cli)（`agy`）、[Copilot CLI](https://github.com/github/copilot-cli)、[Pi](https://github.com/earendil-works/pi)、[opencode](https://opencode.ai) 这几个 coding agent 的会话，以及最近几条 shell 命令。重启后，每个窗格的第一个提示符上方会说明这里之前在跑什么；如果是被打断的 agent 会话，还会把接回命令预填到命令行。rxr 自己不执行任何命令：命令摆在那里，回车由你来按。
-
-只重启 Rex App（客户端）不会结束你的 shell，因为[它们由 Rex 服务端保管](https://www.superlogical.com/rex/docs/features/session-restore)，也就没有什么要恢复的。
 
 ## 效果
 
@@ -86,12 +94,12 @@ $ rxr resume 3f2a9c1e-…  # claude --resume 3f2a9c1e-…
 
 | Agent | 配置文件 | Hook 事件 |
 | --- | --- | --- |
-| Claude Code | `~/.claude/settings.json`（设了 `CLAUDE_CONFIG_DIR` 时是 `$CLAUDE_CONFIG_DIR/settings.json`） | `SessionStart`、`SessionEnd` |
-| Codex | `~/.codex/hooks.json` | `SessionStart`、`SessionEnd` |
-| Antigravity CLI | `~/.gemini/config/hooks.json` | `SessionStart`、`PreInvocation` |
-| Copilot CLI | `~/.copilot/hooks/rxr.json`（设了 `COPILOT_HOME` 时在它下面），rxr 自己的 hook 文件 | `SessionStart`、`SessionEnd` |
-| Pi | `~/.pi/agent/extensions/rxr.ts`（设了 `PI_CODING_AGENT_DIR` 时在它下面），rxr 自己的扩展 | `session_start`、`session_shutdown` |
-| opencode | `$OPENCODE_CONFIG_DIR`（否则即 `$XDG_CONFIG_HOME/opencode`，默认 `~/.config/opencode`）：`plugins/rxr/tui.ts`（rxr 自己的文件，由 2.x 自动发现），以及 1.x 使用的 `tui.json`（只有 `tui.jsonc` 时改它）中指向 `~/.local/share/rxr/rxr-opencode.ts`（Homebrew 装的是 `$(brew --prefix)/opt/rxr/libexec/rxr-opencode.ts`）的 `plugin` 条目 | 界面上显示的会话，以及退出 |
+| [Claude Code](https://claude.com/product/claude-code) | `~/.claude/settings.json`（设了 `CLAUDE_CONFIG_DIR` 时是 `$CLAUDE_CONFIG_DIR/settings.json`） | `SessionStart`、`SessionEnd` |
+| [Codex](https://github.com/openai/codex) | `~/.codex/hooks.json` | `SessionStart`、`SessionEnd` |
+| [Antigravity CLI](https://antigravity.google/cli) | `~/.gemini/config/hooks.json` | `SessionStart`、`PreInvocation` |
+| [Copilot CLI](https://github.com/github/copilot-cli) | `~/.copilot/hooks/rxr.json`（设了 `COPILOT_HOME` 时在它下面），rxr 自己的 hook 文件 | `SessionStart`、`SessionEnd` |
+| [Pi](https://github.com/earendil-works/pi) | `~/.pi/agent/extensions/rxr.ts`（设了 `PI_CODING_AGENT_DIR` 时在它下面），rxr 自己的扩展 | `session_start`、`session_shutdown` |
+| [opencode](https://opencode.ai) | `$OPENCODE_CONFIG_DIR`（否则即 `$XDG_CONFIG_HOME/opencode`，默认 `~/.config/opencode`）：`plugins/rxr/tui.ts`（rxr 自己的文件，由 2.x 自动发现），以及 1.x 使用的 `tui.json`（只有 `tui.jsonc` 时改它）中指向 `~/.local/share/rxr/rxr-opencode.ts`（Homebrew 装的是 `$(brew --prefix)/opt/rxr/libexec/rxr-opencode.ts`）的 `plugin` 条目 | 界面上显示的会话，以及退出 |
 
 某个 agent 的目录（`~/.claude`、`~/.codex`、`~/.gemini/antigravity-cli`、`~/.copilot`、`~/.pi/agent`、`~/.config/opencode`）不存在时，安装脚本会跳过它。装好那个 agent 之后再跑一遍安装（或 `rxr setup`）即可。
 
@@ -110,16 +118,14 @@ Copilot CLI、Pi、opencode：
 
 ### Homebrew
 
-之前用 `make install` 装过的，先在仓库里运行一次 `make uninstall`，再新开一个 shell（或者把下面的命令换成 `command rxr setup`）：已经打开的 shell 里加载的 `rxr` 函数属于旧的安装，不认识 `setup`。两种安装方式同一时间只用一种。它们把自己写过什么记在同一个文件里，所以任何一种的卸载都会把另一种写的 hook 和 `~/.zshrc` 那一行一起撤掉。
-
 ```sh
 brew install iTofu/tap/rxr
 rxr setup
 ```
 
-Homebrew 不能往你的主目录里写东西，所以 `~/.zshrc` 那一行和各个 hook 条目由 `rxr setup` 来加。它做的事和下面的安装脚本一样，只是不复制脚本：脚本留在 Homebrew 放的位置，写进配置的路径都是 `$(brew --prefix)/opt/rxr/libexec/`，这个路径不随版本变化。想先预览，用 `rxr setup --dry-run`。重复运行不会再改动任何东西。
+Homebrew 不能往你的主目录里写东西，所以 `~/.zshrc` 那一行和各个 hook 条目由 `rxr setup` 来加。它做的事和下面的安装脚本一样，只是不复制脚本：脚本留在 Homebrew 放的位置，写进配置的路径都是 `$(brew --prefix)/opt/rxr/libexec/`，这个路径不随版本变化。想先预览，用 `rxr setup --dry-run`。重复运行不会再改动任何东西。在 Rex 窗格里新开一个 shell 就开始记录。
 
-在 Rex 窗格里新开一个 shell 就开始记录。
+> **之前用 `make install` 装过？** 先在仓库里运行一次 `make uninstall`，再新开一个 shell（或者把上面的命令换成 `command rxr setup`）：已经打开的 shell 里加载的 `rxr` 函数属于旧的安装，不认识 `setup`。两种安装方式同一时间只用一种；它们把自己写过什么记在同一个文件里，所以任何一种的卸载都会把另一种写的 hook 和 `~/.zshrc` 那一行一起撤掉。
 
 ### 从源码安装
 

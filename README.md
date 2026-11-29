@@ -1,12 +1,20 @@
 # rxr
 
+Per-pane session history and prefilled resume commands for [Rex](https://www.superlogical.com/) server restarts — never auto-runs.
+
 English | [中文](README.zh-CN.md)
 
+When the Rex server restarts (Restart Server, a server update, a crash, or a Mac reboot), your panes and layout come back, but the programs in them do not. On the first prompt back, rxr shows what was running: for an interrupted **Claude Code, Codex, Antigravity CLI (`agy`), Copilot CLI, Pi, or opencode** session, it prefills the resume command; when a pane's last activity was plain shell commands, it lists the last 3 without prefilling. rxr never runs anything by itself — you read the command and press Enter.
+
+Works alongside [Rex's built-in restore](https://www.superlogical.com/rex/docs/features/session-restore): covers agents that don't report OSC 7577 yet, keeps per-pane history, and stays quiet in panes Rex already restored. *(Restarting only the Rex app client keeps your shells alive, so there is nothing to restore.)*
+
+```sh
+brew install iTofu/tap/rxr
+rxr setup   # preview first with: rxr setup --dry-run
+```
+*Requires **zsh** in Rex panes, Python 3.9+, and `rex` on `PATH` (tested on macOS; Linux should work, less tested). [Full install](#install) · [Uninstall](#uninstall)*
+
 ![rxr in a Rex pane: an agent is working, the Rex server restarts, the new shell fills in the resume command, Enter brings the session back](docs/demo/rxr.gif)
-
-When the [Rex](https://www.superlogical.com/) server restarts (Restart Server, a server update, a crash, or a Mac reboot), your panes and layout come back, but the programs that were running in them do not. rxr remembers, per pane, your [Claude Code](https://claude.com/product/claude-code), [Codex](https://github.com/openai/codex), [Antigravity CLI](https://antigravity.google/cli) (`agy`), [Copilot CLI](https://github.com/github/copilot-cli), [Pi](https://github.com/earendil-works/pi) and [opencode](https://opencode.ai) sessions and the last few shell commands. After a restart, the first prompt in each pane says what was there and, for an interrupted agent session, pre-fills the resume command. rxr never runs anything by itself: you read the command and press Enter.
-
-Restarting just the Rex app (a client) doesn't end your shells, because the [Rex server keeps them](https://www.superlogical.com/rex/docs/features/session-restore), so there is nothing to restore.
 
 ## What it looks like
 
@@ -86,12 +94,12 @@ The command's first word decides, so `npx opencode` counts as a plain command. A
 
 | Agent | Config file | Hook events |
 | --- | --- | --- |
-| Claude Code | `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR/settings.json` when set) | `SessionStart`, `SessionEnd` |
-| Codex | `~/.codex/hooks.json` | `SessionStart`, `SessionEnd` |
-| Antigravity CLI | `~/.gemini/config/hooks.json` | `SessionStart`, `PreInvocation` |
-| Copilot CLI | `~/.copilot/hooks/rxr.json` (under `$COPILOT_HOME` when set), a hook file of rxr's own | `SessionStart`, `SessionEnd` |
-| Pi | `~/.pi/agent/extensions/rxr.ts` (under `$PI_CODING_AGENT_DIR` when set), an extension of rxr's own | `session_start`, `session_shutdown` |
-| opencode | `$OPENCODE_CONFIG_DIR` (else `$XDG_CONFIG_HOME/opencode`, default `~/.config/opencode`): `plugins/rxr/tui.ts` (rxr's own file, auto-discovered by 2.x) and, for 1.x, an entry in `tui.json` (`tui.jsonc` when that is the only one) pointing at `~/.local/share/rxr/rxr-opencode.ts` (with Homebrew, `$(brew --prefix)/opt/rxr/libexec/rxr-opencode.ts`) | the session the TUI shows, and its exit |
+| [Claude Code](https://claude.com/product/claude-code) | `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR/settings.json` when set) | `SessionStart`, `SessionEnd` |
+| [Codex](https://github.com/openai/codex) | `~/.codex/hooks.json` | `SessionStart`, `SessionEnd` |
+| [Antigravity CLI](https://antigravity.google/cli) | `~/.gemini/config/hooks.json` | `SessionStart`, `PreInvocation` |
+| [Copilot CLI](https://github.com/github/copilot-cli) | `~/.copilot/hooks/rxr.json` (under `$COPILOT_HOME` when set), a hook file of rxr's own | `SessionStart`, `SessionEnd` |
+| [Pi](https://github.com/earendil-works/pi) | `~/.pi/agent/extensions/rxr.ts` (under `$PI_CODING_AGENT_DIR` when set), an extension of rxr's own | `session_start`, `session_shutdown` |
+| [opencode](https://opencode.ai) | `$OPENCODE_CONFIG_DIR` (else `$XDG_CONFIG_HOME/opencode`, default `~/.config/opencode`): `plugins/rxr/tui.ts` (rxr's own file, auto-discovered by 2.x) and, for 1.x, an entry in `tui.json` (`tui.jsonc` when that is the only one) pointing at `~/.local/share/rxr/rxr-opencode.ts` (with Homebrew, `$(brew --prefix)/opt/rxr/libexec/rxr-opencode.ts`) | the session the TUI shows, and its exit |
 
 The installer skips an agent whose directory (`~/.claude`, `~/.codex`, `~/.gemini/antigravity-cli`, `~/.copilot`, `~/.pi/agent`, `~/.config/opencode`) does not exist. Run it (or `rxr setup`) again after installing that agent.
 
@@ -110,16 +118,14 @@ Copilot CLI, Pi and opencode:
 
 ### Homebrew
 
-Coming from `make install`? Run `make uninstall` in the clone first, then open a new shell (or type `command rxr setup` below): the `rxr` function an open shell already loaded belongs to the old install and doesn't know `setup`. Use one install method at a time. Both keep their record of what they wrote in the same file, so either one's uninstall also takes out the hooks and the `~/.zshrc` line the other wrote.
-
 ```sh
 brew install iTofu/tap/rxr
 rxr setup
 ```
 
-Homebrew can't write to your home directory, so `rxr setup` adds the `~/.zshrc` line and the hook entries. It does what the installer below does, except copying the scripts: they stay where Homebrew put them, and everything it writes points at `$(brew --prefix)/opt/rxr/libexec/`, a path that stays the same from one version to the next. Preview it with `rxr setup --dry-run`. Running it again changes nothing.
+Homebrew can't write to your home directory, so `rxr setup` adds the `~/.zshrc` line and the hook entries. It does what the installer below does, except copying the scripts: they stay where Homebrew put them, and everything it writes points at `$(brew --prefix)/opt/rxr/libexec/`, a path that stays the same from one version to the next. Preview it with `rxr setup --dry-run`. Running it again changes nothing. Open a new shell in a Rex pane to start recording.
 
-Open a new shell in a Rex pane to start recording.
+> **Coming from `make install`?** Run `make uninstall` in the clone first, then open a new shell (or type `command rxr setup` above): the `rxr` function an open shell already loaded belongs to the old install and doesn't know `setup`. Use one install method at a time. Both keep their record of what they wrote in the same file, so either one's uninstall also takes out the hooks and the `~/.zshrc` line the other wrote.
 
 ### From a clone
 
