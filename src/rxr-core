@@ -1,0 +1,1525 @@
+#!/usr/bin/env -S python3 -IB
+"""rxr-core: remember which agent session runs in which Rex pane.
+
+  rxr-core hook <claude|codex|agy> <start|end>   agent hook (reads hook JSON on stdin)
+  rxr-core boot                                  first prompt of a shell (called by rxr.zsh)
+  rxr-core ui [N|-a]                             backend of `rxr`, `rxr N`, `rxr -a`
+  rxr-core resume <ID>                           backend of `rxr resume <ID>`
+  rxr-core gc                                    daily cleanup (started by rxr.zsh)
+  rxr-core help | version
+
+One record file per pane: $XDG_STATE_HOME/rxr/<block id>, one TSV line per entry, oldest
+first, at most MAX lines. The shell side (rxr.zsh) writes the same format with zsh builtins.
+Only a name of PANE_RE's shape is a record; the other files there (install-manifest.json,
+*.tmp, .seen-*, .lock-*, ...) never are. Every change to a record is a load, change and save
+under the pane's lock .lock-<block id> (locked()), which rxr.zsh takes too.
+Columns (FIELDS):
+
+  key    entry id: "<shell pid>.<usec>" from rxr.zsh, "h<agent pid>.<time>" from a hook
+  t0 t1  start / last update, Unix time in whole seconds
+  state  run | exit | sig (killed by a signal) | unk (agent with no reliable end event)
+  code   exit status, "r:<reason>" from an agent's end hook, "-" when unknown
+  kind   cmd, or the agent: claude | codex | agy | another agent's name
+  sid    session id, "-" when none
+  spid   pid of the shell that ran it      apid  pid of the agent, "-" when none
+  cwd    launch directory                  lcwd  Claude's last directory
+  flags  "h" = the resume line was added to history
+  cmd    the command line as typed (control characters turned into spaces); one that
+         looks like it holds a secret is stored by rxr.zsh as "<program> [hidden]"
+  n      times this pane ran it (see merge()); missing = 1
+
+Talks to rxr.zsh through stdout lines: "H<TAB>text" = add to history,
+"Z<TAB>text" = prefill the command line, "X<TAB>dir<TAB>argv..." = run.
+Everything meant for the human goes to stderr.
+"""
+import contextlib
+import fcntl
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import unicodedata
+
+VERSION = '0.1.0'
+HOME = os.path.expanduser('~')
+
+
+def xdg(var, default):
+    v = os.environ.get(var, '')
+    return v if v.startswith('/') else os.path.join(HOME, default)
+
+
+STATE = os.path.join(xdg('XDG_STATE_HOME', '.local/state'), 'rxr')
+CLAUDE = os.environ.get('CLAUDE_CONFIG_DIR', '')
+CLAUDE = CLAUDE if CLAUDE.startswith('/') else os.path.join(HOME, '.claude')
+CLOSED = os.path.join(STATE, '.closed')
+# a record file's name: the pane's Rex block id (a UUID) without "block:" (rxr.zsh checks the same)
+PANE_RE = re.compile(r'[0-9A-Za-z][0-9A-Za-z_-]*')
+MAX = 10
+WAIT = 90  # seconds `rxr resume` waits for Codex's app-server to let go of a session
+LOCK_WAIT = 2  # seconds to wait for a pane's lock before going on without it
+KEEP_CLOSED = 90 * 86400
+# n = how many times this pane ran it (merged rows, see merge()); it is the last column,
+# so lines written without it stay valid with n = 1
+FIELDS = 'key t0 t1 state code kind sid spid apid cwd lcwd flags cmd n'.split()
+NAMES = {'claude': 'Claude Code', 'codex': 'Codex', 'agy': 'agy'}
+SHORT = {'claude': 'Claude', 'agy': 'agy', 'codex': 'Codex'}
+# each agent's own resume command; {} is the session id
+NATIVE = {'claude': ['claude', '--resume', '{}'], 'codex': ['codex', 'resume', '{}'], 'agy': ['agy', '--resume', '{}']}
+SID_RE = re.compile(r'^[0-9A-Za-z][0-9A-Za-z_-]{7,80}$')
+# a session id as the agents write them: a UUID, never a piece of a longer run of letters
+# and digits (rxr.zsh has a copy)
+UUID_RE = re.compile(r'(?<![0-9A-Za-z_])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-'
+                     r'[0-9A-Fa-f]{12}(?![0-9A-Za-z])')
+# resume-by-id flags per --help (agy's -c is --continue, not a resume flag)
+RESUME_FLAGS = {'agy': ('-r', '--resume', '--conversation'), 'claude': ('-r', '--resume')}
+# a node process runs one of these agents when its script has this name or sits in this
+# package: whole path components, so claude-code-router is not
+NODE_AGENTS = (('claude', 'claude-code'),)
+# node options whose value is the next word (node --help, v22-v26); -e / -p take the script
+# itself, so there is no script file then
+NODE_VALUE_OPTS = frozenset((
+    '-r', '--require', '--import', '--loader', '--experimental-loader', '-C', '--conditions',
+    '--env-file', '--env-file-if-exists', '--input-type', '--inspect-port', '--debug-port',
+    '--title', '--watch-path', '--disable-warning', '--redirect-warnings', '--icu-data-dir',
+    '--openssl-config', '--localstorage-file', '--experimental-config-file', '--test-reporter',
+    '--test-reporter-destination', '--test-name-pattern', '--test-skip-pattern', '--secure-heap',
+    '--secure-heap-min', '--stack-trace-limit', '--unhandled-rejections', '--diagnostic-dir',
+    '--report-directory', '--report-filename', '--report-signal', '--cpu-prof-dir',
+    '--heap-prof-dir', '--heapsnapshot-signal', '--dns-result-order', '--max-http-header-size',
+    '--tls-cipher-list', '--tls-keylog', '--use-largepages', '--trace-event-categories',
+    '--trace-event-file-pattern', '--policy-integrity', '--experimental-policy', '--permission-audit'))
+NODE_EVAL = frozenset(('-e', '--eval', '-p', '--print'))
+ASSIGN_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
+PREFIX = ('command', 'builtin', 'exec', 'noglob', 'nocorrect', 'time', 'nohup', 'env')  # as rxr.zsh
+SECRET_RE = re.compile(r'token|key|secret|password|passwd|auth|bearer', re.I)
+LONG_RUN = re.compile(r'[A-Za-z0-9]{20,}')  # SECRET_RE and LONG_RUN: rxr.zsh has a copy
+CTL = re.compile('[\x00-\x1f\x7f-\x9f\u2028\u2029]')  # never inside a field (rxr.zsh: _rxr_ctl)
+CLAUDE_VER = re.compile(r'^\d+\.\d+\.\d+$')  # claude's versioned binary name
+AGY = os.path.join(HOME, '.gemini/antigravity-cli')
+REX = ['rex', '--autostart=false', '--timeout', '3s']
+TIME_FMT = '%m-%d %H:%M:%S'
+os.environ['PATH'] = os.environ.get('PATH', '') + ':/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin'
+
+
+def _zh():
+    for k in ('LC_ALL', 'LC_MESSAGES', 'LANG'):
+        v = os.environ.get(k, '')
+        if v:
+            return v.startswith('zh')
+    return False
+
+
+# ---------------------------------------------------------------- messages
+
+ZH = _zh()
+
+# key: (English, Chinese)
+MSG = {
+    'session': ('session', '会话'),
+    'session.agy': ('conversation', '对话'),
+    'running': ('running', '运行中'),
+    'interrupted': ('interrupted', '被打断'),
+    'interrupted.restart': ('interrupted by restart', '被重启打断'),
+    'exited': ('exited', '已退出'),
+    'exited.normal': ('exited normally', '已正常退出'),
+    'unknown': ('state unknown', '状态不明'),
+    'killed': ('killed by a signal', '被信号终止'),
+    'finished': ('finished', '已结束'),
+    'exit.code': ('exit code %s', '退出码 %s'),
+    'command': ('command', '命令'),
+    'masked': ('%s [arguments hidden]', '%s [参数已隐去]'),
+    'banner.agent': ('── Before Rex restarted, this pane was running ', '── Rex 重启前，这个窗格在跑 '),
+    'banner.cmds': ('── Before Rex restarted, recent commands in this pane ', '── Rex 重启前，这个窗格最近的命令 '),
+    'banner.last_seen': ('(last seen %s)', '（最后记录 %s）'),
+    'banner.at': ('(%s)', '（%s）'),
+    'label.cmd': ('command', '原命令'),
+    'label.dir': ('dir', '目录'),
+    'label.last': ('last in', '最后在'),
+    'banner.later': ('  This %s was resumed later in %s; nothing prefilled here',
+                     '  这个%s后来在 %s 接回过，这里不再预填'),
+    'banner.prefilled': ('  The resume command is filled in: Enter resumes, Ctrl-C clears it. More: rxr',
+                         '  命令已经填好，回车接回；不想接回就按 Ctrl-C 清掉。看更多：rxr'),
+    'banner.history': ('  To resume, press ↑ to find the resume command',
+                       '  想接回的话，按 ↑ 能翻到接回命令'),
+    'banner.unsure': ('  Not sure it was interrupted, so nothing is prefilled; type rxr to resume',
+                      '  不确定它是不是被打断的，所以没有预填；要接回就敲 rxr'),
+    'banner.no_id': ('  No session ID was recorded, so it cannot be resumed; the command is above',
+                     '  没记到会话 ID，接不回；原命令在上面'),
+    'banner.earlier': ('  Earlier: %s (%s); type rxr to see it', '  更早还有 %s（%s），敲 rxr 查看'),
+    'later_in': ('resumed later in %s', '后来在 %s 接回过'),
+    'in_dir': ('  (in %s)', '  （在 %s）'),
+    'col.time': ('time', '时间'),
+    'col.type': ('type', '类型'),
+    'col.state': ('state', '状态'),
+    'col.what': ('what', '内容'),
+    'col.dir': ('dir', '目录'),
+    'prefilled': ('  ← prefilled', '  ← 已预填'),
+    'seen': ('Last recorded: ', '各家最后记录：'),
+    'seen.never': ('%s never', '%s 无记录'),
+    'ui.empty': ('rxr: nothing recorded in this pane yet. All panes: rxr -a',
+                 'rxr：这个窗格还没有记录。看所有窗格：rxr -a'),
+    'ui.range': ('rxr: there is no entry %s (this pane has %d)', 'rxr：没有第 %s 条（这个窗格有 %d 条）'),
+    'ui.none': ('No agent session in this pane can be resumed.', '这个窗格没有能接回的 agent 会话。'),
+    'ui.no_id': ('Entry %d has no session ID; it cannot be resumed.', '第 %d 条没有会话 ID，接不回。'),
+    'all.empty': ('rxr: nothing recorded yet.', 'rxr：还没有任何记录。'),
+    'all.here': (' (this pane)', '（就是这里）'),
+    'all.no_rex': ('(cannot reach the Rex Server, so pane names are not shown)',
+                   '（连不上 Rex Server，窗格名称显示不出来）'),
+    'all.hint': ('To resume one: rxr resume <session ID> (the part of the ID shown is enough)',
+                 '接回其中一条：rxr resume <会话 ID>（ID 写列表里显示的那几位就够）'),
+    'tab': ('tab %d', '标签页 %d'),
+    'tab.name': (' "%s"', '「%s」'),
+    'pane.n': (' / pane %d', ' / 窗格 %d'),
+    'pane.closed': ('closed pane %s', '已关闭的窗格 %s'),
+    'pane': ('pane %s', '窗格 %s'),
+    'where.app': ('%s (pid %d)', '%s（pid %d）'),
+    'where.unknown': ('not in rxr records (pid %d, tty %s)', '不在 rxr 的记录里（pid %d，终端 %s）'),
+    'resume.usage': ('usage: rxr resume <session ID>', '用法：rxr resume <会话 ID>'),
+    'resume.ambiguous': ('rxr: %s matches more than one session; give the full ID.',
+                         'rxr：%s 对应不止一个会话，请写完整 ID。'),
+    'resume.not_found': ('rxr: session %s not found (not in rxr records, nor in the session stores '
+                         'of Claude Code / agy / Codex).',
+                         'rxr：找不到会话 %s（rxr 的记录里没有，Claude Code / agy / Codex 的会话存储里也没有）。'),
+    'resume.running': ('✗ This session is already running; not resuming it twice.',
+                       '✗ 这个会话已经在运行，没有重复接回。'),
+    'resume.where': ('  It is running in: %s', '  原窗格是：%s'),
+    'resume.held': ('✗ After %d s a Codex background process still holds this session: it may be open in '
+                    'Codex somewhere else (another terminal or the app). Not resuming it twice.',
+                    '✗ 等了 %d 秒，Codex 后台进程还占着这个会话：可能别处（另一个终端或 Codex 应用）正开着它。'
+                    '没有重复接回。'),
+    'resume.wait': ('rxr: a Codex background process still holds this session (it probably just exited); '
+                    'waiting up to %d s for it to let go. Ctrl-C to cancel.',
+                    'rxr：Codex 后台进程还占着这个会话（多半刚退出），最多等 %d 秒让它放开；Ctrl-C 取消。'),
+    'resume.cancel': ('rxr: cancelled; nothing resumed.', 'rxr：已取消，没有接回。'),
+    'resume.dir_gone': ('rxr: the launch directory no longer exists; resuming in the current directory: %s',
+                        'rxr：启动目录已不存在，在当前目录接回：%s'),
+    'resume.no_dir': ('rxr: no launch directory was recorded; resuming in the current directory: %s',
+                      'rxr：没有记到启动目录，就在当前目录接回：%s'),
+    'resume.go': ('rxr: resuming %(name)s %(sid)s in %(dir)s', 'rxr：在 %(dir)s 接回 %(name)s %(sid)s'),
+}
+
+HELP = ('''rxr — resume the agent sessions of Rex panes (Claude Code / agy / Codex)
+
+  rxr               list this pane's entries and prefill the resume command of its newest agent session
+  rxr N             prefill entry N (1 is the newest)
+  rxr -a            list the entries of all panes, closed ones included (kept for 90 days)
+  rxr resume <ID>   resume a session: refuse if it is already running somewhere else;
+                    otherwise go back to its launch directory and run the agent's own resume command
+                    (claude --resume / codex resume / agy --resume)
+  rxr -h            show this help
+Lists read like a terminal: oldest on top, newest at the bottom; the newest (#1) sits right above the prompt.
+A session run several times in one pane takes one row; "×N" after it is the count.
+Times are local, MM-DD HH:MM:SS, e.g. 11-28 16:33:21.
+
+After an unexpected Rex Server restart, the first prompt of the new shell says what the pane ran last:
+  an agent, interrupted  → prefill the resume command (on every restart) and add it to history (once)
+  an agent, exited       → only add it to history; state unknown → only a hint
+  a plain command        → list the last 3 commands (oldest on top), with one line for an earlier agent
+                           session; nothing prefilled, nothing added to history; commands that look like
+                           they hold a secret show only the program name
+Typed claude --resume / agy -r / agy --resume / agy --conversation / codex resume <ID>
+are recognized as well, without waiting for the agent to report its session.
+Records: %(state)s   Scripts: %(code)s''',
+        '''rxr — 接回 Rex 窗格里的 agent 会话（Claude Code / agy / Codex）
+
+  rxr               列出这个窗格的记录，并把最新一条 agent 会话的接回命令预填到命令行
+  rxr N             预填第 N 条（1 是最新的一条）
+  rxr -a            列出所有窗格的记录，包括已经关掉的（保留 90 天）
+  rxr resume <ID>   接回会话：先查它是不是已经在别处运行，在运行就拒绝；
+                    否则回到启动时的目录，执行 agent 自己的接回命令
+                    （claude --resume / codex resume / agy --resume）
+  rxr -h            显示这段说明
+列表和终端一样旧的在上、新的在下，最新的一条（#1）紧挨着提示符。
+同一个会话在一个窗格里跑过多次只占一行，后面的「×N」是次数。
+时间是本地时间，格式 MM-DD HH:MM:SS，例如 11-28 16:33:21。
+
+Rex Server 意外重启后，新 shell 的第一个提示符上方会按这个窗格最后跑的是什么来提示：
+  最后是 agent，被打断 → 预填接回命令（每次重启都填），并写进历史（只写一次）
+  最后是 agent，已退出 → 只写进历史；状态不明 → 只提示
+  最后是普通命令       → 列出最近的 3 条命令（旧在上、新在下），更早的 agent 会话只提一行，
+                         不预填、不写历史；看起来含密钥的命令只显示程序名
+直接敲的 claude --resume / agy -r / agy --resume / agy --conversation / codex resume <ID>
+也会被认出来，不用等 agent 自己报上会话。
+记录在 %(state)s，脚本在 %(code)s。''')
+
+
+def t(msg, *args, **kw):
+    s = MSG[msg][1 if ZH else 0]
+    return s % (kw or args) if (args or kw) else s
+
+
+def noun(kind):
+    return t('session.agy') if kind == 'agy' else t('session')
+
+
+# ---------------------------------------------------------------- records
+
+def in_pane(block):
+    """block is a Rex block id that names a record file."""
+    return block.startswith('block:') and bool(PANE_RE.fullmatch(block[6:]))
+
+
+def pane_file(block):
+    return os.path.join(STATE, block.removeprefix('block:'))
+
+
+def lock_file(path):
+    return os.path.join(os.path.dirname(path), '.lock-' + os.path.basename(path))
+
+
+@contextlib.contextmanager
+def locked(path, wait=None):
+    """Hold the lock file path (a POSIX lock, the kind rxr.zsh's `zsystem flock` takes) for a
+    load, change and save, so that two writers never undo each other's change. After wait
+    seconds, or when the lock can't be had at all, go on without it: a lost update beats a
+    hook that hangs the agent."""
+    fd = None
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        end = time.monotonic() + (LOCK_WAIT if wait is None else wait)
+        while True:
+            try:
+                fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= end:
+                    break
+                time.sleep(0.02)
+    except OSError:
+        pass
+    try:
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)  # releases the lock
+
+
+def load(path):
+    try:
+        with open(path, encoding='utf-8', errors='replace', newline='') as f:
+            lines = f.read().split('\n')  # only \n ends a line here: not \r, U+2028, ...
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        parts = line.split('\t')
+        n = parts.pop() if len(parts) > 13 and parts[-1].isdigit() else '1'  # no n: rxr.zsh line
+        if len(parts) >= 13:
+            e = dict(zip(FIELDS, parts[:12]), cmd='\t'.join(parts[12:]), n=n)
+            if e['sid'] == '-':  # a typed `agy -r <id>` etc.: the agent reports it only later
+                e['kind'], e['sid'] = native_resume(e['cmd']) or (e['kind'], '-')
+            out.append(e)
+    return merge(out)
+
+
+def ident(e):
+    """Rows of one pane that are the same thing: an agent session, or the same command
+    line run in the same directory. None: never merged (an agent without a session id)."""
+    if has_id(e):
+        return e['kind'], e['sid']
+    if e['kind'] == 'cmd':
+        return 'cmd', e['cmd'], e['cwd']
+    return None
+
+
+def merge(entries):
+    """One row per ident: the newest row stands for it (its key, time, state, dirs) and
+    counts all of them. rxr.zsh and fold_into() merge when they write; this catches
+    the rest (records written before, a typed resume command the agent reports later)."""
+    last = {}
+    for e in sorted(entries, key=lambda e: int_(e['t0'])):
+        if ident(e):
+            last[ident(e)] = e
+    for e in entries:
+        top = last.get(ident(e)) if ident(e) else None
+        if top is not None and top is not e:
+            top['n'] = count(top) + count(e)
+    return [e for e in entries if not ident(e) or last[ident(e)] is e]
+
+
+def count(e):
+    return max(1, int_(e.get('n'), 1))
+
+
+def fold_into(e, entries):
+    """e now carries (kind, sid): drop the pane's other rows of that session and count them
+    into e. e itself is counted once unless it already was that session (a later hook)."""
+    dups = [x for x in entries if x is not e and has_id(x) and (x['kind'], x['sid']) == (e['kind'], e['sid'])]
+    e['n'] = e.pop('_was', 1) + sum(count(x) for x in dups)
+    return [x for x in entries if not any(x is d for d in dups)]
+
+
+def words_of(cmd):
+    """Words of a command line from its program on (VAR=x, env, exec, ... skipped)."""
+    w = cmd.split()
+    while w and (ASSIGN_RE.match(w[0]) or w[0] in PREFIX):
+        w.pop(0)
+    return w
+
+
+def native_resume(cmd):
+    """(kind, sid) when the command line resumes an agent session by id, else None."""
+    for part in reversed(re.split(r'&&|\|\||;', cmd.split(' #', 1)[0])):
+        w = [x.strip('\'"') for x in words_of(part)]
+        kind = os.path.basename(w[0]) if w else ''
+        if kind not in NATIVE:
+            continue
+        args, sid = w[1:], None
+        if kind == 'codex':
+            if 'resume' in args:
+                sid = next((x for x in args[args.index('resume') + 1:] if UUID_RE.fullmatch(x)), None)
+        elif '--fork-session' not in args:  # claude: a fork gets a new id
+            for i, x in enumerate(args):
+                flag, eq, val = x.partition('=')
+                if flag in RESUME_FLAGS[kind]:
+                    sid = val if eq else (args[i + 1] if i + 1 < len(args) else None)
+                    break
+        return (kind, sid) if sid and UUID_RE.fullmatch(sid) else None
+    return None
+
+
+def save(path, entries):
+    entries = sorted(entries, key=lambda e: int_(e['t0']))[-MAX:]
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    tmp = '%s.%d.tmp' % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        for e in entries:
+            f.write('\t'.join(clean(e.get(k)) for k in FIELDS[:-1]) + '\t%d\n' % count(e))
+    os.replace(tmp, path)
+
+
+def clean(v):
+    v = '-' if v in (None, '') else str(v)
+    return CTL.sub(' ', v)
+
+
+def int_(v, default=0):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def shell_owned(e):
+    return e['key'][:1].isdigit()  # written by rxr.zsh preexec: "<shell pid>.<usec>"
+
+
+def all_panes():
+    for path in glob.glob(os.path.join(STATE, '*')):
+        name = os.path.basename(path)
+        if PANE_RE.fullmatch(name) and os.path.isfile(path):
+            yield 'block:' + name, load(path)
+
+
+# ---------------------------------------------------------------- processes
+
+def ps(pid, col):
+    try:
+        return subprocess.run(['ps', '-o', col, '-p', str(pid)], capture_output=True,
+                              text=True, timeout=3).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+
+def proc(pid):
+    """(ppid, comm basename, comm) of pid, or None. macOS gives comm as a path; Linux gives
+    the bare name (cut to 15 bytes), so there argv says where the program is. For node,
+    argv says which script it runs (an npm install of Claude Code)."""
+    out = ps(pid, 'ppid=,comm=')
+    if not out:
+        return None
+    ppid, _, comm = out.partition(' ')
+    comm = comm.strip()
+    if os.path.basename(comm) == 'node' or ('/' not in comm and sys.platform != 'darwin'):
+        comm = program(ps(pid, 'args=')) or comm
+    return int_(ppid), os.path.basename(comm), comm
+
+
+def program(args):
+    """The program an argv line runs: its first word, or the agent (NODE_AGENTS) a node
+    runs the script of."""
+    w = args.split()
+    if not w:
+        return ''
+    i = node_script(w)
+    if i:
+        for name, package in NODE_AGENTS:
+            if os.path.basename(w[i]) == name or '/%s/' % package in '/%s/' % w[i]:
+                return name
+    return w[0]
+
+
+def node_script(words):
+    """Index of the script in a node argv (node [options] script args), or None: not node,
+    or no script file (-e / -p, or options only)."""
+    if not words or os.path.basename(words[0]) != 'node':
+        return None
+    i = 1
+    while i < len(words):
+        w = words[i]
+        if w == '--':
+            return i + 1 if i + 1 < len(words) else None
+        if w in NODE_EVAL or w.partition('=')[0] in NODE_EVAL:
+            return None
+        if not w.startswith('-'):
+            return i
+        i += 2 if w in NODE_VALUE_OPTS else 1
+    return None
+
+
+def agent_of(comm):
+    if comm in NAMES:
+        return comm
+    if CLAUDE_VER.match(comm):
+        return 'claude'
+    return None
+
+
+def ancestors(pid):
+    """(pid, comm basename, comm) of pid and its parents, nearest first."""
+    chain = []
+    while pid > 1 and len(chain) < 40:
+        p = proc(pid)
+        if not p:
+            break
+        chain.append((pid, p[1], p[2]))
+        pid = p[0]
+    return chain
+
+
+def codex_role(path):
+    if '/app-server-daemon/' in path:
+        return 'daemon'  # codex CLI's shared app-server: runs sessions and their hooks
+    if path.startswith('/Applications/'):
+        return 'app'
+    return 'cli'
+
+
+def codex_clis():
+    darwin = sys.platform == 'darwin'  # Linux: comm has no path, so codex_role needs argv
+    out = subprocess.run(['ps', '-A', '-o', 'pid=,comm=' if darwin else 'pid=,args='],
+                         capture_output=True, text=True, timeout=5).stdout
+    pids = []
+    for line in out.splitlines():
+        pid, _, comm = line.strip().partition(' ')
+        comm = comm.strip() if darwin else program(comm)
+        if os.path.basename(comm) == 'codex' and codex_role(comm) == 'cli':
+            pids.append(int_(pid))
+    return pids
+
+
+# From the clap definitions of codex-rs/cli (rust-v0.172.0): the subcommands that never
+# open the TUI (resume, fork and agents do), and the options before them that take a value.
+CODEX_BATCH = frozenset((
+    'exec', 'e', 'review', 'login', 'logout', 'mcp', 'mcp-server', 'plugin', 'app-server',
+    'remote-control', 'app', 'completion', 'update', 'doctor', 'sandbox', 'debug', 'apply', 'a',
+    'queue', 'archive', 'unarchive', 'delete', 'migrate-rollouts', 'migrate-nfs-db', 'cloud',
+    'cloud-tasks', 'exec-server', 'features', 'tcp-tunnel', 'git-credential', 'execpolicy',
+    'responses-api-proxy', 'help'))
+CODEX_VALUE_OPTS = frozenset((
+    '-c', '--config', '--enable', '--disable', '--remote', '--remote-auth-token-env', '-i',
+    '--image', '-m', '--model', '--local-provider', '-p', '--profile', '-s', '--sandbox', '-a',
+    '--ask-for-approval', '-C', '--cd', '--add-dir'))
+
+
+def codex_subcommand(words):
+    """The first word of a codex argv that is neither an option nor an option's value:
+    a subcommand or the prompt. '' when there is none."""
+    i = 1
+    while i < len(words) and words[i] != '--':
+        if not words[i].startswith('-'):
+            return words[i]
+        i += 2 if words[i] in CODEX_VALUE_OPTS else 1
+    return ''
+
+
+def codex_dir(words, cwd):
+    """Where a codex TUI starts its sessions: its -C / --cd, relative to its working
+    directory cwd, else cwd itself. None when unknown: --worktree, or no cwd."""
+    cd, it = '', iter(words[1:])
+    for w in it:
+        if w == '--':
+            break
+        if w == '--worktree' or w.startswith('--worktree='):
+            return None
+        if w in ('-C', '--cd'):
+            cd = next(it, '')
+        elif w.startswith('--cd='):
+            cd = w[5:]
+        elif w.startswith('-C'):
+            cd = w[2:].removeprefix('=')  # -Cdir, -C=dir
+    return os.path.realpath(os.path.join(cwd, cd)) if cwd else None
+
+
+def codex_tuis(pids):
+    """{pid: argv words} of those codex CLIs that run the TUI on a terminal. None at all
+    while one of them is a `codex exec --remote`: as of rust-v0.172.0 that is the only way
+    an exec session runs in the shared app-server (exec is otherwise in-process, its hooks
+    below it), and from there it looks like any TUI's. The argv can hold a prompt: it
+    stays in this process, never printed or stored."""
+    if not pids:
+        return {}
+    out = subprocess.run(['ps', '-o', 'pid=,tty=,args=', '-p', ','.join(map(str, pids))],
+                         capture_output=True, text=True, timeout=3).stdout
+    tuis = {}
+    for line in out.splitlines():
+        f = line.split(None, 2)
+        words = f[2].split() if len(f) == 3 else []
+        sub = codex_subcommand(words)
+        if sub in ('exec', 'e') and any(w == '--remote' or w.startswith('--remote=') for w in words):
+            return {}
+        if words and f[1] not in ('?', '??', '-') and sub not in CODEX_BATCH:
+            tuis[int_(f[0])] = words
+    return tuis
+
+
+def cwds(pids):
+    """{pid: real working directory}, from lsof."""
+    out = subprocess.run(['lsof', '-a', '-d', 'cwd', '-p', ','.join(map(str, pids)), '-Fn'],
+                         capture_output=True, text=True, timeout=3).stdout
+    found, pid = {}, None
+    for line in out.splitlines():
+        if line[:1] == 'p':
+            pid = int_(line[1:])
+        elif line[:1] == 'n' and pid:
+            found[pid] = os.path.realpath(line[1:])
+    return found
+
+
+def alive(pid):
+    pid = int_(pid)
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def lsof_pids(paths):
+    paths = [p for p in paths if os.path.exists(p)]
+    if not paths:
+        return []
+    try:
+        out = subprocess.run(['lsof', '-t', '--'] + paths, capture_output=True,
+                             text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return sorted({int(x) for x in out.split() if x.isdigit()})
+
+
+def read_fields(path, keys):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return {k: d.get(k) for k in keys} if isinstance(d, dict) else {}
+
+
+# ---------------------------------------------------------------- hook
+
+def hook(agent, event):
+    if agent == 'agy':  # agy wants a JSON object on stdout
+        sys.stdout.write('{}\n')
+        sys.stdout.flush()
+    try:
+        _hook(agent, event)
+    except Exception:
+        pass  # never get in the agent's way
+    return 0
+
+
+def _hook(agent, event):
+    if agent not in NAMES:
+        return
+    data = json.loads(sys.stdin.read(1 << 20) or '{}')
+    if not isinstance(data, dict) or data.get('agent_id'):
+        return  # sub-agent
+    if agent == 'agy':
+        sid = data.get('conversationId')
+        cwd = data.get('cwd') or (data.get('workspacePaths') or [None])[0]
+    else:
+        sid = data.get('session_id')
+        cwd = data.get('cwd')
+    if not isinstance(sid, str) or not SID_RE.match(sid):
+        return
+    if agent == 'codex':
+        return codex_hook(event, sid, cwd, data)
+    if agent == 'agy' and not os.path.exists(os.path.join(AGY, 'presence', sid + '.lock')):
+        return  # sub-agent conversations never get a presence lock
+    block = os.environ.get('REX_BLOCK', '')
+    if not in_pane(block) or os.environ.get('TMUX') or os.environ.get('STY'):
+        return  # not in a Rex pane, or inside tmux / screen that inherited its REX_BLOCK
+    lcwd = (cwd or '-') if agent == 'claude' else '-'
+    if event == 'end':
+        if agent == 'claude' and data.get('reason') in ('clear', 'resume'):
+            return  # same process carries on with another id
+        # by id alone, as the agent may be gone by now. The row is one a start report wrote
+        # after the checks below, or a typed resume (see load()) that never went through
+        # them; such a row is the shell's, so only its t1 (and Claude's lcwd) changes here.
+        return record_end(pane_file(block), agent, sid, data, lcwd)
+
+    chain = ancestors(os.getppid())
+    idx = next((i for i, (_, c, _) in enumerate(chain) if agent_of(c) == agent), None)
+    if idx is None:
+        return
+    if any(agent_of(c) for _, c, _ in chain[idx + 1:]):
+        return  # nested inside another agent
+    apid = chain[idx][0]  # the process the shell started
+    spid = chain[idx + 1][0] if idx + 1 < len(chain) else '-'
+    if agent == 'claude':
+        sj = read_fields(os.path.join(CLAUDE, 'sessions/%d.json' % apid),
+                         ('sessionId', 'kind', 'entrypoint', 'cwd'))
+        if sj.get('kind') != 'interactive' or sj.get('entrypoint') != 'cli' or sj.get('sessionId') != sid:
+            return  # claude -p / sdk / background
+        cwd = sj.get('cwd') or cwd  # launch dir; the hook's cwd is where the session is now
+    record_start(pane_file(block), agent, sid, apid, spid, cwd, lcwd)
+
+
+def codex_hook(event, sid, cwd, data):
+    """Codex runs its sessions, and their hooks, in a shared app-server that outlives the
+    TUI that started it, so neither the hook's REX_BLOCK nor its ancestry says which pane
+    the session is in. Work from the TUI instead (codex_tui); the pane is the one whose
+    record names a shell above that TUI."""
+    if event == 'end':
+        hits = [(int_(e['t0']), b) for b, es in all_panes() for e in es
+                if e['kind'] == 'codex' and e['sid'] == sid]
+        if hits:  # the id is exact; no need to know where the TUI was
+            record_end(pane_file(max(hits)[1]), 'codex', sid, data, '-')
+        return
+    found = codex_pane(codex_tui(cwd))
+    if found:
+        block, tui, shell = found
+        record_start(pane_file(block), 'codex', sid, tui, shell, cwd, '-')
+
+
+def codex_tui(cwd):
+    """The pid of the codex TUI this session runs in, or None when unsure. A codex above
+    the hook ran it (embedded); else, from the daemon, the only TUI that starts its
+    sessions in the session's directory (codex_dir). Even a single TUI must match: as of
+    Codex 0.172 remote-control sessions (started from ChatGPT) run in the same daemon with
+    no local process at all. Missing a session beats giving it the wrong pane."""
+    for pid, base, path in ancestors(os.getppid()):
+        if base != 'codex':
+            continue
+        role = codex_role(path)
+        if role == 'daemon':
+            break  # the shared app-server: any TUI may own the session
+        return pid if role == 'cli' and codex_tuis([pid]) else None  # the app, codex exec, ...
+    tuis = codex_tuis(codex_clis())
+    if not tuis or not cwd:
+        return None
+    here = cwds(list(tuis))
+    hits = [p for p, w in tuis.items() if codex_dir(w, here.get(p)) == os.path.realpath(cwd)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def codex_pane(tui):
+    """(block, TUI pid, shell pid): the pane whose record names a shell above the TUI."""
+    if not tui:
+        return None
+    owner = {}  # shell pid -> (newest entry time, block), from entries rxr.zsh wrote
+    for b, es in all_panes():
+        for e in es:
+            if shell_owned(e) and int_(e['t0']) > owner.get(e['spid'], (0, None))[0]:
+                owner[e['spid']] = (int_(e['t0']), b)
+    for pid, comm, _ in ancestors(tui)[1:]:
+        if str(pid) in owner:
+            return owner[str(pid)][1], tui, pid
+        if agent_of(comm):
+            return None  # this codex was started from inside another agent
+    return None  # not under a recorded Rex shell (other terminal, shell without rxr, hidden command)
+
+
+def record_end(path, agent, sid, data, lcwd):
+    with locked(lock_file(path)):
+        _record_end(path, agent, sid, data, lcwd)
+
+
+def _record_end(path, agent, sid, data, lcwd):
+    entries = load(path)
+    e = latest(x for x in entries if x['kind'] == agent and x['sid'] == sid)
+    if not e:
+        return
+    e['t1'] = int(time.time())
+    if agent == 'claude':
+        e['lcwd'] = lcwd
+    if not shell_owned(e):  # a shell-owned entry gets its exit code from precmd
+        # Claude says prompt_input_exit / logout when the user quits, "other" when it is
+        # killed (SIGHUP / SIGTERM). Codex only ever says "other".
+        reason = re.sub(r'[^a-z_]', '', str(data.get('reason') or ''))[:30]
+        e['code'] = 'r:' + (reason or '-')
+        if agent == 'claude':
+            e['state'] = 'exit' if reason in ('prompt_input_exit', 'logout') else e['state']
+        else:
+            e['state'] = 'unk'
+    save(path, entries)
+
+
+def record_start(path, agent, sid, apid, spid, cwd, lcwd):
+    """The pane's row of the agent process apid now carries session sid. The same process
+    starting another session (/clear, /new, /resume, ...) moves its row to the new id."""
+    with locked(lock_file(path)):
+        if not _record_start(path, agent, sid, apid, spid, cwd, lcwd):
+            return
+    seen = os.path.join(STATE, '.seen-' + agent)
+    with open(seen, 'a'):
+        os.utime(seen)
+
+
+def _record_start(path, agent, sid, apid, spid, cwd, lcwd):
+    entries = load(path)
+    now = int(time.time())
+    state = 'unk' if agent == 'agy' else 'run'  # what a start leaves a row the shell does not own in
+    e = latest(x for x in entries if x['apid'] == str(apid) and x['state'] in ('run', 'unk'))
+    if (e and e['sid'] == sid and now - int_(e['t1']) < 60 and e['lcwd'] == clean(lcwd)
+            and (shell_owned(e) or e['state'] == state)):
+        return False  # agy PreInvocation fires every turn; nothing new
+    if not e:
+        e = latest(x for x in entries if shell_owned(x) and x['state'] == 'run'
+                   and x['spid'] == str(spid) and x['apid'] == '-')
+    if not e:
+        e = {'key': 'h%d.%d' % (apid, now), 't0': now, 'spid': spid, 'cmd': agent}
+        entries.append(e)
+    if not shell_owned(e):  # running, whatever an end hook of its previous session said
+        e.update(state=state, code='-')
+    if (e.get('kind'), e.get('sid')) == (agent, sid):
+        e['_was'] = count(e)
+    else:
+        e['flags'] = '-'
+    e.update(kind=agent, sid=sid, apid=apid, cwd=cwd or e.get('cwd'), lcwd=lcwd, t1=now)
+    save(path, fold_into(e, entries))
+    return True
+
+
+def latest(it):
+    best = None
+    for e in it:
+        if best is None or int_(e['t0']) >= int_(best['t0']):
+            best = e
+    return best
+
+
+# ---------------------------------------------------------------- display helpers
+
+COLOR = sys.stderr.isatty() and not os.environ.get('NO_COLOR')
+
+
+def c(code, s):
+    return '\033[%sm%s\033[0m' % (code, s) if COLOR else s
+
+
+GRAY, RED, GREEN, YELLOW = '90', '31', '32', '33'
+
+
+def err(*lines):
+    for line in lines:
+        sys.stderr.write(line + '\n')
+
+
+def width(s):
+    s = re.sub(r'\033\[[0-9;]*m', '', s)
+    return sum(2 if unicodedata.east_asian_width(ch) in 'WF' else 1 for ch in s)
+
+
+def pad(s, n):
+    return s + ' ' * max(0, n - width(s))
+
+
+def rule(title):
+    return title + '─' * max(4, 60 - width(title))
+
+
+def safe(s):
+    """Text from records or other programs, safe to print: control and format characters
+    (ESC, BEL, bidi overrides, ...) become "?", so none of it reaches the terminal as a
+    command. For every untrusted field shown: commands, directories, labels."""
+    return ''.join('?' if unicodedata.category(ch) in ('Cc', 'Cf') else ch for ch in str(s))
+
+
+def name_of(kind):
+    return NAMES.get(kind) or safe(kind)
+
+
+def tilde(p):
+    if p in (None, '-', ''):
+        return '-'
+    return safe('~' + p[len(HOME):] if p == HOME or p.startswith(HOME + '/') else p)
+
+
+def when(ts):
+    """Local time to the second, the same everywhere so rows line up and two entries of the
+    same minute stay apart."""
+    ts = int_(ts)
+    return time.strftime(TIME_FMT, time.localtime(ts)) if ts else '-'
+
+
+def short_id(sid):
+    """What lists show of a session id: its first 8 characters."""
+    return sid[:8]
+
+
+def native_argv(kind, sid):
+    return [w.replace('{}', sid) for w in NATIVE[kind]]
+
+
+def resume_line(kind, sid):
+    return 'rxr resume %s  # %s' % (sid, ' '.join(native_argv(kind, sid)))
+
+
+def display_cmd(e):
+    cmd = e['cmd']
+    if cmd.startswith('rxr resume') and '#' in cmd:
+        cmd = cmd.split('#', 1)[1].strip() or cmd  # the agent's own resume command
+    return safe(mask(cmd))
+
+
+def mask(cmd):
+    """Display only: hide the arguments of a command line that looks like it holds a secret
+    (rxr.zsh already stores such a line as "<program> [hidden]")."""
+    if cmd.endswith(' [hidden]') and ' ' not in cmd[:-9]:
+        return t('masked', cmd[:-9])
+    if SECRET_RE.search(cmd) or LONG_RUN.search(UUID_RE.sub('', cmd)):
+        w = words_of(cmd)
+        return t('masked', os.path.basename(w[0]) if w else '')
+    return cmd
+
+
+def has_id(e):
+    return e['kind'] in NATIVE and e['sid'] != '-'
+
+
+def times(e):
+    """' ×N' after a session or command this pane ran N >= 2 times."""
+    return ' ×%d' % count(e) if count(e) > 1 else ''
+
+
+def clip(s, tail, n):
+    """s cut to n characters with tail (' ×N') kept whole at the end."""
+    return (s[:n - 1 - len(tail)] + '…' if len(s) + len(tail) > n else s) + tail
+
+
+def state_label(e, short=False):
+    """(text, color) of an entry, seen from a live shell."""
+    st = e['state']
+    if st in ('run', 'unk') and e['kind'] != 'cmd' and alive(e['apid']):
+        pr = proc(e['apid'])
+        if pr and (e['kind'] not in NATIVE or agent_of(pr[1]) == e['kind']):
+            return t('running'), YELLOW
+    if st == 'run' and e['apid'] == '-' and alive(e['spid']):
+        return t('running'), YELLOW
+    if st in ('run', 'sig'):
+        return t('interrupted' if short else 'interrupted.restart'), RED
+    if st == 'exit':
+        return t('exited' if short else 'exited.normal'), GREEN
+    return t('unknown'), GRAY
+
+
+def claude_transcripts(sid):
+    return glob.glob(os.path.join(CLAUDE, 'projects', '*', glob.escape(sid) + '.jsonl'))
+
+
+def latest_file(paths):
+    def mtime(p):
+        try:
+            return os.stat(p).st_mtime
+        except OSError:
+            return -1
+    return max(paths, key=mtime, default=None)
+
+
+def claude_cwd(sid):
+    """Where a Claude session is now, or None. `/cd` (Claude Code 2.1.169+) moves the
+    transcript to the new project and changes the session's directory, so the launch dir rxr
+    recorded can be stale. Read from the tail of the newest transcript: the target of the last
+    `relocated` record, else the last cwd whose project is the transcript's (not a
+    subdirectory a command cd'ed into). Only a directory that exists counts."""
+    path = latest_file(claude_transcripts(sid))
+    if not path:
+        return None
+    try:
+        with open(path, 'rb') as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 65536))
+            tail = f.read().decode('utf-8', 'replace').split('\n')
+    except OSError:
+        return None
+    project = os.path.basename(os.path.dirname(path))
+    moved, same = [], []
+    for line in tail:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue  # also the first, cut line of the tail
+        if not isinstance(d, dict):
+            continue
+        if d.get('type') == 'relocated' and isinstance(d.get('relocatedCwd'), str):
+            moved.append(d['relocatedCwd'])
+        cwd = d.get('cwd')
+        if isinstance(cwd, str) and re.sub(r'[^A-Za-z0-9]', '-', cwd) == project:
+            same.append(cwd)
+    for x in moved[-1:] + same[-1:]:
+        if x.startswith('/') and os.path.isdir(x):
+            return x
+    return None
+
+
+def stored(kind, sid):
+    """Whether the agent still has session sid: True, False, or None when it can't be told
+    (codex keeps threads in several stores)."""
+    if kind == 'claude':
+        return bool(claude_transcripts(sid))
+    if kind == 'agy':
+        return os.path.exists(os.path.join(AGY, 'conversations', sid + '.db'))
+    if kind == 'codex':
+        return True if codex_files(sid) else None
+    return None
+
+
+def transcript_exists(kind, sid):
+    return stored(kind, sid) is not False
+
+
+def codex_files(sid):
+    base = os.path.join(HOME, '.codex')
+    pat = 'rollout-*-%s.jsonl' % glob.escape(sid)
+    files = glob.glob(os.path.join(base, 'sessions', '*', '*', '*', pat))
+    files += glob.glob(os.path.join(base, 'archived_sessions', pat))
+    lock = os.path.join(base, 'thread-writer-locks', sid + '.lock')
+    return files + ([lock] if os.path.exists(lock) else [])
+
+
+# ---------------------------------------------------------------- rex layout
+
+_LABELS = None
+
+
+def pane_labels():
+    """block id -> human label, from the Rex server. {} if it can't be asked."""
+    global _LABELS
+    if _LABELS is not None:
+        return _LABELS
+    _LABELS = {}
+    try:
+        sessions = rex_json('ls')['sessions']
+        for s in sessions:
+            info = rex_json('session', 'inspect', s['session_id'])
+            for ti, w in enumerate(info.get('windows', []), 1):
+                blocks = []
+                for layer in w.get('layers', []):
+                    walk_layout(layer.get('layout') or {}, blocks)
+                wl = w.get('label') or ''
+                tab = t('tab', ti) + (t('tab.name', wl) if wl and not re.match(r'^Window [0-9a-f]{8}$', wl) else '')
+                for pi, b in enumerate(blocks, 1):
+                    label = '%s / %s' % (s.get('label') or '?', tab)
+                    if len(blocks) > 1:
+                        label += t('pane.n', pi)
+                    _LABELS[b] = safe(label)
+    except Exception:
+        _LABELS = {}
+    return _LABELS
+
+
+def walk_layout(node, out):
+    if node.get('block_id'):
+        out.append(node['block_id'])
+    sp = node.get('split') or {}
+    for side in ('before', 'after'):
+        if sp.get(side):
+            walk_layout(sp[side], out)
+
+
+def rex_json(*args):
+    out = subprocess.run(REX + list(args) + ['--json'], capture_output=True, text=True, timeout=8)
+    if out.returncode != 0:
+        raise RuntimeError('rex failed')
+    return json.loads(out.stdout)
+
+
+def label_of(block):
+    labels = pane_labels()
+    if block in labels:
+        return labels[block]
+    short = safe(block.removeprefix('block:')[-8:])
+    return t('pane.closed', short) if labels else t('pane', short)
+
+
+# ---------------------------------------------------------------- boot
+
+def boot():
+    block = os.environ.get('REX_BLOCK', '')
+    if not in_pane(block):
+        return 0
+    path = pane_file(block)
+    entries = load(path)
+    if not entries:
+        return 0
+    subj = latest(entries)  # strictly by time: whatever ran last in this pane
+    if subj['kind'] == 'cmd':
+        return boot_cmds(entries, block)
+    if has_id(subj) and not transcript_exists(subj['kind'], subj['sid']):
+        return 0  # the agent already deleted that session
+
+    kind, sid = subj['kind'], subj['sid']
+    later = later_pane(block, subj)
+    if subj['state'] == 'unk':
+        case = 'unknown'
+    elif subj['state'] == 'exit':
+        case = 'exited'
+    else:
+        case = 'interrupted'
+
+    head = '  ' + c(YELLOW, name_of(kind)) + '  '
+    if has_id(subj):
+        head += '%s %s  ' % (noun(kind), safe(short_id(sid)))
+    if case == 'interrupted':
+        head += c(RED, t('interrupted.restart')) + '  ' + c(GRAY, t('banner.last_seen', when(subj['t1'])))
+    elif case == 'exited':
+        head += c(GREEN, t('exited.normal')) + '  ' + c(GRAY, t('banner.at', when(subj['t1'])))
+    else:
+        head += c(GRAY, t('unknown')) + '  ' + c(GRAY, t('banner.last_seen', when(subj['t1'])))
+    lw = max(width(t(k)) for k in ('label.cmd', 'label.dir', 'label.last')) + 2
+    lines = ['', c(GRAY, rule(t('banner.agent'))), head]
+    lines.append('  ' + pad(t('label.cmd'), lw) + display_cmd(subj))
+    lines.append('  ' + pad(t('label.dir'), lw) + tilde(subj['cwd']))
+    if kind == 'claude' and subj['lcwd'] not in ('-', subj['cwd']):
+        lines.append('  ' + pad(t('label.last'), lw) + tilde(subj['lcwd']))
+
+    out = []
+    flags = subj['flags'] if subj['flags'] != '-' else ''
+    if has_id(subj) and later:
+        lines.append(c(GRAY, t('banner.later', noun(kind), label_of(later))))
+    elif has_id(subj) and case in ('interrupted', 'exited'):
+        line = resume_line(kind, sid)
+        if 'h' not in flags:
+            out.append('H\t' + line)
+            flags += 'h'
+        if case == 'interrupted':  # every time: prefilled text runs nothing until Enter
+            out.append('Z\t' + line)
+            lines.append(c(GRAY, t('banner.prefilled')))
+        else:
+            lines.append(c(GRAY, t('banner.history')))
+    elif has_id(subj):
+        lines.append(c(GRAY, t('banner.unsure')))
+    else:
+        lines.append(c(GRAY, t('banner.no_id')))
+        older = resumable(entries)  # an agent without ID must not hide one that can be resumed
+        if older:
+            lines.append(earlier(older, block))
+    err(*lines)
+    if (subj['flags'] if subj['flags'] != '-' else '') != flags:
+        with locked(lock_file(path)):
+            fresh = load(path)  # re-read: an agent hook may have written meanwhile
+            for e in fresh:
+                if e['key'] == subj['key']:
+                    e['flags'] = flags
+            save(path, fresh)
+    for o in out:
+        print(o)
+    return 0
+
+
+def later_pane(block, subj):
+    """Another pane that took the same session over after subj, or None."""
+    if not has_id(subj):
+        return None
+    hit = newest(lambda e: e['kind'] == subj['kind'] and e['sid'] == subj['sid']
+                 and int_(e['t0']) > int_(subj['t0']))
+    return hit[0] if hit and hit[0] != block else None
+
+
+def resumable(entries):
+    """The newest agent session in the pane that can still be resumed, or None."""
+    return latest(e for e in entries if has_id(e) and transcript_exists(e['kind'], e['sid']))
+
+
+def earlier(agent, block):
+    """The gray line that points at an older agent session in the pane."""
+    what = name_of(agent['kind'])
+    if has_id(agent):
+        what += ' %s %s%s' % (noun(agent['kind']), safe(short_id(agent['sid'])), times(agent))
+    later = later_pane(block, agent)
+    st = (t('later_in', label_of(later)) if later else
+          t({'exit': 'exited', 'unk': 'unknown'}.get(agent['state'], 'interrupted')))
+    return c(GRAY, t('banner.earlier', what, st))
+
+
+def boot_cmds(entries, block):
+    """The pane last ran a plain command: list its last commands (rxr.zsh keeps 3), oldest
+    first so the newest sits right above the prompt. Nothing is prefilled or put into
+    history: rerunning a command by accident is worse than retyping it, and a history line
+    for an older agent would come up first on ↑, before the user's own last command."""
+    cmds = sorted((e for e in entries if e['kind'] == 'cmd'), key=lambda e: int_(e['t0']))[-3:]
+    here = cmds[-1]['cwd']
+    states = [cmd_state(e) for e in cmds]
+    tw = max(width(when(e['t0'])) for e in cmds)
+    sw = max(width(text) for text, _ in states)
+    lw = width(t('label.dir')) + 4
+    lines = ['', c(GRAY, rule(t('banner.cmds')))]
+    agent = resumable(entries) or latest(e for e in entries if e['kind'] != 'cmd' and not has_id(e))
+    if agent:
+        lines.append(earlier(agent, block))
+    lines.append('  ' + pad(t('label.dir'), lw) + tilde(here))
+    for e, (text, col) in zip(cmds, states):
+        cmd = clip(display_cmd(e), times(e), 70)
+        other = c(GRAY, t('in_dir', tilde(e['cwd']))) if e['cwd'] != here else ''
+        lines.append('  %s  %s  %s%s' % (pad(when(e['t0']), tw), c(col, pad(text, sw)), cmd, other))
+    err(*lines)
+    return 0
+
+
+def cmd_state(e):
+    if e['state'] == 'run':
+        return t('interrupted.restart'), RED
+    if e['state'] == 'sig':
+        return t('killed'), RED
+    if e['code'] in ('0', '-'):
+        return t('finished'), GRAY
+    return t('exit.code', safe(e['code'])), GRAY
+
+
+# ---------------------------------------------------------------- rxr
+
+def ui(args):
+    if args and args[0] == '-a':
+        return show_all()
+    block = os.environ.get('REX_BLOCK', '')
+    entries = load(pane_file(block)) if in_pane(block) else []
+    entries = sorted(entries, key=lambda e: int_(e['t0']))[::-1]  # ties: file order is run order
+    if not entries and not args:
+        err(t('ui.empty'))
+        return 0  # nothing to show is not an error, like ls in an empty directory
+    if args:
+        n = int_(args[0], -1)
+        if not 1 <= n <= len(entries):
+            err(t('ui.range', args[0], len(entries)))
+            return 2
+        pick = entries[n - 1]
+    else:
+        pick = next((e for e in entries if has_id(e)), None)
+    print_table(entries, mark=pick if pick is not None and has_id(pick) else None)  # only what is prefilled
+    err('  ' + c(GRAY, seen_line()))
+    if pick is None:
+        err(t('ui.none'))
+        return 0
+    if not has_id(pick):
+        err(t('ui.no_id', entries.index(pick) + 1))
+        return 1
+    print('Z\t' + resume_line(pick['kind'], pick['sid']))
+    return 0
+
+
+def row(i, e):
+    kind = name_of(e['kind']) if e['kind'] != 'cmd' else t('command')
+    text, col = state_label(e, short=True)
+    what = '%s %s' % (noun(e['kind']), safe(short_id(e['sid']))) if has_id(e) else display_cmd(e)
+    what = clip(what, times(e), 40)
+    return ['%d' % i, when(e['t0']), c(YELLOW, kind) if e['kind'] != 'cmd' else kind,
+            c(col, text), what, tilde(e['cwd'])]
+
+
+def print_table(entries, mark=None, indent='  '):
+    """entries newest first; #1 is the newest (what `rxr N` means), but it is printed
+    last, so the list reads oldest to newest down to the prompt like a terminal."""
+    numbered = list(enumerate(entries, 1))[::-1]
+    head = ['#'] + [t(k) for k in ('col.time', 'col.type', 'col.state', 'col.what', 'col.dir')]
+    rows = [head] + [row(i, e) for i, e in numbered]
+    widths = [max(width(r[k]) for r in rows) for k in range(6)]
+    for n, r in enumerate(rows):
+        line = indent + '  '.join(pad(r[k], widths[k]) for k in range(5)) + '  ' + r[5]
+        if n == 0:
+            line = c(GRAY, re.sub(r'\033\[[0-9;]*m', '', line))
+        elif mark is not None and numbered[n - 1][1] is mark:
+            line += c(GRAY, t('prefilled'))
+        err(line)
+
+
+def seen_line():
+    parts = []
+    for a in SHORT:
+        try:
+            parts.append('%s %s' % (SHORT[a], when(os.stat(os.path.join(STATE, '.seen-' + a)).st_mtime)))
+        except OSError:
+            parts.append(t('seen.never', SHORT[a]))
+    return t('seen') + ' · '.join(parts)
+
+
+def show_all():
+    panes = [(b, es) for b, es in all_panes() if es]
+    if not panes:
+        err(t('all.empty'))
+        return 0
+    panes.sort(key=lambda p: max(int_(e['t0']) for e in p[1]))  # most recent pane last, by the prompt
+    labels = pane_labels()
+    here = os.environ.get('REX_BLOCK', '')
+    for b, es in panes:
+        if b in labels:
+            head = '%s%s  %s' % (labels[b], t('all.here') if b == here else '', safe(b.removeprefix('block:')[-8:]))
+        else:
+            head = label_of(b)
+        err(c(GRAY, '── ' + head))
+        print_table(sorted(es, key=lambda e: int_(e['t0']))[::-1], indent='  ')
+        err('')
+    if not labels:
+        err(c(GRAY, t('all.no_rex')))
+    err('  ' + c(GRAY, seen_line()))
+    err('  ' + c(GRAY, t('all.hint')))
+    return 0
+
+
+def find_session(arg):
+    """(kind, sid, newest entry, its block) for a full id or unique prefix."""
+    hits = {}
+    for b, es in all_panes():
+        for e in es:
+            if has_id(e) and (e['sid'] == arg or (len(arg) >= 8 and e['sid'].startswith(arg))):
+                k = (e['kind'], e['sid'])
+                if k not in hits or int_(e['t0']) > int_(hits[k][0]['t0']):
+                    hits[k] = (e, b)
+    if len(hits) > 1:
+        return 'ambiguous', None, None, None
+    if hits:
+        (kind, sid), (e, b) = next(iter(hits.items()))
+        return kind, sid, e, b
+    if not SID_RE.match(arg):
+        return None, None, None, None
+    for kind in SHORT:  # a full id only, in the agents' own stores
+        if stored(kind, arg):
+            return kind, arg, None, None
+    return None, None, None, None
+
+
+def running(kind, sid):
+    pids = set()
+    if kind == 'claude':
+        for p in glob.glob(os.path.join(CLAUDE, 'sessions', '*.json')):
+            sj = read_fields(p, ('sessionId', 'pid'))
+            if sj.get('sessionId') == sid and alive(sj.get('pid')):
+                pr = proc(sj['pid'])
+                if pr and agent_of(pr[1]) == 'claude':
+                    pids.add(int(sj['pid']))
+    elif kind == 'codex':
+        # Every holder counts, the CLI's shared app-server included: it keeps a session
+        # loaded for about a minute after its TUI quits (resume() waits that out), but it
+        # also serves TUIs we never recorded (a manual `codex resume` elsewhere).
+        pids.update(lsof_pids(codex_files(sid)))
+    elif kind == 'agy':
+        pids.update(lsof_pids([os.path.join(AGY, 'presence', sid + '.lock')]))
+    me = os.environ.get('RXR_SPID', '')
+    for _, es in all_panes():  # backstop: what we recorded ourselves
+        for e in es:
+            if e['kind'] != kind or e['sid'] != sid:
+                continue
+            if e['state'] in ('run', 'unk') and alive(e['apid']):  # a live agent process
+                pr = proc(e['apid'])
+                if pr and agent_of(pr[1]) == kind:
+                    pids.add(int(e['apid']))
+            elif (shell_owned(e) and e['state'] == 'run' and e['apid'] == '-' and e['spid'] != me
+                  and alive(e['spid'])):
+                # another live shell's `rxr resume` (claimed) or typed resume of it whose agent
+                # has not reported yet: Codex's for one, until the app-server lets go
+                pids.add(int(e['spid']))
+    return sorted(pids)
+
+
+def is_codex_daemon(pid):
+    pr = proc(pid)
+    return bool(pr) and codex_role(pr[2]) == 'daemon'
+
+
+def daemon_only(pids):
+    """Only Codex's shared app-server holds the session: what it does for about a minute
+    after the TUI quits, which is exactly when a restored pane resumes it."""
+    return bool(pids) and all(is_codex_daemon(p) for p in pids)
+
+
+def refuse(pids):
+    others = [p for p in pids if not is_codex_daemon(p)]
+    if not others:  # only after the wait
+        err(c(RED, t('resume.held', WAIT)))
+        return
+    err(c(RED, t('resume.running')))
+    for pid in others:
+        err(c(GRAY, t('resume.where', where(pid))))
+
+
+def newest(pred):
+    """(block, entry) of the newest entry in any pane matching pred, or None."""
+    best = None
+    for b, es in all_panes():
+        for e in es:
+            if pred(e) and (best is None or int_(e['t0']) > int_(best[1]['t0'])):
+                best = (b, e)
+    return best
+
+
+def where(pid):
+    pr = proc(pid)
+    best = (newest(lambda e: str(e['apid']) == str(pid))
+            or newest(lambda e: shell_owned(e) and e['state'] == 'run' and e['spid'] == str(pid)))
+    if not best and pr:  # resumed but not reported yet (agy waits for its next model call):
+        best = newest(lambda e: shell_owned(e) and e['state'] == 'run' and e['spid'] == str(pr[0]))
+    if best:
+        return label_of(best[0])
+    if pr and pr[2].startswith('/Applications/'):
+        return t('where.app', safe(pr[2].split('/')[2].removesuffix('.app')), pid)
+    try:
+        tty = subprocess.run(['ps', '-o', 'tty=', '-p', str(pid)], capture_output=True,
+                             text=True, timeout=3).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        tty = '?'
+    return t('where.unknown', pid, safe(tty or '?'))
+
+
+def resume(args):
+    """The shell's `rxr resume` row either becomes the session's row (claim) or goes: a
+    refused or cancelled resume must not stand in front of the session it was for."""
+    try:
+        rc = _resume(args)
+    except KeyboardInterrupt:
+        err('', c(GRAY, t('resume.cancel')))
+        rc = 130
+    if rc:
+        claim(None)
+    return rc
+
+
+def _resume(args):
+    if not args:
+        err(t('resume.usage'))
+        return 2
+    kind, sid, e, _ = find_session(args[0])
+    if kind == 'ambiguous':
+        err(t('resume.ambiguous', args[0]))
+        return 2
+    if not kind:
+        err(t('resume.not_found', args[0]))
+        return 1
+    end = None
+    while True:
+        # Check and claim under one lock: two shells resuming the same session at once (both
+        # waiting for Codex's app-server, say) must not both go; the second sees the claim.
+        with locked(os.path.join(STATE, '.lock-resume'), wait=15):
+            pids = running(kind, sid)
+            if not daemon_only(pids) or (end is not None and time.monotonic() >= end):
+                if pids:
+                    refuse(pids)
+                    return 1
+                return go(kind, sid, e)
+        if end is None:  # only Codex's app-server holds it: wait for it to let go
+            err(c(GRAY, t('resume.wait', WAIT)))
+            end = time.monotonic() + WAIT
+        time.sleep(1)
+
+
+def go(kind, sid, e):
+    """Claim the session for this shell and tell rxr.zsh to run the agent's resume command."""
+    rec = e['cwd'] if e and e['cwd'] != '-' else None
+    rec = (claude_cwd(sid) if kind == 'claude' else None) or rec  # after a /cd: where the session is now
+    cwd = rec if rec and os.path.isdir(rec) else os.getcwd()
+    if cwd != rec:
+        err(c(GRAY, t('resume.dir_gone' if rec else 'resume.no_dir', tilde(cwd))))
+    err(c(GRAY, t('resume.go', dir=tilde(cwd), name=NAMES[kind], sid=safe(sid))))
+    claim(dict(kind=kind, sid=sid, cwd=cwd, flags='-'))
+    print('\t'.join(['X', cwd] + native_argv(kind, sid)))
+    return 0
+
+
+def claim(fields):
+    """Tag the shell's running `rxr resume` row with the session (fields) right away, as agy
+    only reports a resumed conversation at its next model call; None: remove that row."""
+    spid, block = os.environ.get('RXR_SPID', ''), os.environ.get('REX_BLOCK', '')
+    if not spid.isdigit() or not in_pane(block):
+        return
+    path = pane_file(block)
+    with locked(lock_file(path)):
+        entries = load(path)
+        e = latest(x for x in entries if shell_owned(x) and x['kind'] == 'cmd' and x['state'] == 'run'
+                   and x['spid'] == spid and x['apid'] == '-' and x['cmd'].startswith('rxr resume'))
+        if not e:
+            return
+        if fields is None:
+            save(path, [x for x in entries if x is not e])
+            return
+        e.update(fields)
+        save(path, fold_into(e, entries))
+
+
+def show_help():
+    code = os.path.dirname(os.path.realpath(__file__))
+    err(HELP[1 if ZH else 0] % {'state': tilde(STATE) + '/', 'code': tilde(code) + '/'})
+
+
+# ---------------------------------------------------------------- gc
+
+def gc():
+    try:
+        live = set()
+        for s in rex_json('ls')['sessions']:
+            for b in rex_json('block', 'ls', '-s', s['session_id'])['blocks']:
+                live.add(b['block_id'])
+    except Exception:
+        return 0  # can't reach the server: delete nothing
+    if not live:
+        return 0
+    os.makedirs(CLOSED, mode=0o700, exist_ok=True)
+    now = time.time()
+    for b, _ in list(all_panes()):
+        name = b.removeprefix('block:')
+        mark = os.path.join(CLOSED, name)
+        if b in live:
+            if os.path.exists(mark):
+                os.remove(mark)
+            continue
+        if not os.path.exists(mark):
+            with open(mark, 'w') as f:
+                f.write('%d\n' % now)
+            continue
+        with open(mark) as f:
+            since = int_(f.read().strip(), int(now))
+        if now - since >= KEEP_CLOSED:
+            for p in (pane_file(b), mark, lock_file(pane_file(b))):
+                try:
+                    os.remove(p)
+                except FileNotFoundError:
+                    pass
+    for p in glob.glob(os.path.join(CLOSED, '*')):  # markers whose record is gone, or never was one
+        name = os.path.basename(p)
+        if not PANE_RE.fullmatch(name) or not os.path.isfile(os.path.join(STATE, name)):
+            os.remove(p)
+    for p in glob.glob(os.path.join(STATE, '*.tmp')):  # leftovers of interrupted writes
+        if now - os.stat(p).st_mtime > 3600:
+            os.remove(p)
+    return 0
+
+
+def main(argv):
+    cmd, args = (argv[0], argv[1:]) if argv else ('help', [])
+    if cmd == 'hook' and len(args) == 2:
+        return hook(*args)
+    if cmd == 'boot':
+        return boot()
+    if cmd == 'ui':
+        return ui(args)
+    if cmd == 'resume':
+        return resume(args)
+    if cmd == 'gc':
+        return gc()
+    if cmd in ('version', '-V', '--version'):
+        print('rxr ' + VERSION)
+        return 0
+    show_help()
+    return 0 if cmd in ('help', '-h', '--help') else 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

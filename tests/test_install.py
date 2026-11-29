@@ -1,0 +1,566 @@
+"""install.py on a fake HOME: idempotent, --dry-run, backups, exact uninstall, no config content in output."""
+import glob
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import unittest
+
+from helpers import CORE, REPO, Sandbox, write_json
+
+CANARY = 'canary-value-7f3e'  # stands in for anything secret inside a config file
+
+CLAUDE = {'env': {'SOME_TOKEN': CANARY}, 'hooks': {
+    'SessionStart': [{'matcher': 'startup', 'hooks': [{'type': 'command', 'command': 'echo other ' + CANARY}]}],
+    'Stop': [{'hooks': [{'type': 'command', 'command': 'true'}]}]}, 'model': 'x'}
+CODEX = {'hooks': {'SessionStart': [{'hooks': [{'type': 'command', 'command': 'rex __internal x'}]}]}}
+AGY = {'other-tool': {'SessionStart': [{'type': 'command', 'command': 'echo ' + CANARY}]}}
+ZSHRC = "export PS1='$ '\nalias k=%s\n" % CANARY
+
+
+class Install(unittest.TestCase):
+    def setUp(self):
+        self.sb = Sandbox(xdg=False)
+        h = self.sb.home
+        self.files = {
+            'claude': os.path.join(h, '.claude', 'settings.json'),
+            'codex': os.path.join(h, '.codex', 'hooks.json'),
+            'agy': os.path.join(h, '.gemini', 'config', 'hooks.json'),
+            'zshrc': os.path.join(h, '.zshrc'),
+        }
+        write_json(self.files['claude'], CLAUDE)
+        write_json(self.files['codex'], CODEX)
+        write_json(self.files['agy'], AGY)
+        os.makedirs(os.path.join(h, '.gemini', 'antigravity-cli'))
+        with open(self.files['zshrc'], 'w') as f:
+            f.write(ZSHRC)
+        os.chmod(self.files['codex'], 0o640)
+        self.original = self.snapshot()
+
+    def tearDown(self):
+        self.sb.cleanup()
+
+    def snapshot(self):
+        out = {}
+        for k, p in self.files.items():
+            with open(p, 'rb') as f:
+                out[k] = (f.read(), stat.S_IMODE(os.stat(p).st_mode))
+        return out
+
+    def json(self, key):
+        with open(self.files[key], encoding='utf-8') as f:
+            return json.load(f)
+
+    def backups(self):
+        return sorted(glob.glob(os.path.join(self.sb.state, '.backups', '*')))
+
+    def install(self, *args):
+        rc, out, err = self.sb.install(*args)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn(CANARY, out + err, 'config content must never be printed')
+        return out
+
+    def test_dry_run_changes_nothing(self):
+        out = self.install('--dry-run')
+        self.assertIn('would add', out)
+        self.assertIn('dry run', out)
+        self.assertEqual(self.snapshot(), self.original)
+        self.assertFalse(os.path.exists(self.sb.data))
+        self.assertFalse(os.path.exists(self.sb.state))
+
+    def test_install_is_idempotent_and_uninstall_exact(self):
+        out = self.install()
+        self.assertIn('run /hooks and approve', out, 'tell the user to approve the Codex hooks')
+        bin_ = os.path.join(self.sb.data, 'rxr-core')
+        self.assertEqual(stat.S_IMODE(os.stat(bin_).st_mode), 0o755)
+        self.assertTrue(os.path.isfile(os.path.join(self.sb.data, 'rxr.zsh')))
+
+        claude = self.json('claude')
+        self.assertEqual(claude['env'], CLAUDE['env'])
+        self.assertEqual(claude['hooks']['Stop'], CLAUDE['hooks']['Stop'])
+        ss = claude['hooks']['SessionStart']
+        self.assertEqual(ss[0], CLAUDE['hooks']['SessionStart'][0], 'existing entries stay in place')
+        self.assertEqual(ss[1]['hooks'][0]['command'], '%s hook claude start' % bin_)
+        self.assertEqual(claude['hooks']['SessionEnd'][0]['hooks'][0]['command'], '%s hook claude end' % bin_)
+
+        codex = self.json('codex')
+        self.assertEqual(codex['hooks']['SessionStart'][0], CODEX['hooks']['SessionStart'][0])
+        self.assertEqual(codex['hooks']['SessionStart'][1]['hooks'][0]['command'], '%s hook codex start' % bin_)
+        self.assertEqual(codex['hooks']['SessionEnd'][0]['hooks'][0]['timeout'], 3)
+        self.assertEqual(stat.S_IMODE(os.stat(self.files['codex']).st_mode), 0o640, 'file mode kept')
+
+        agy = self.json('agy')
+        self.assertEqual(agy['other-tool'], AGY['other-tool'])
+        self.assertEqual(sorted(agy['rxr']), ['PreInvocation', 'SessionStart'])
+
+        with open(self.files['zshrc']) as f:
+            zshrc = f.read()
+        self.assertTrue(zshrc.startswith(ZSHRC))
+        self.assertTrue(zshrc.rstrip('\n').endswith('  # rxr'))
+        self.assertEqual(zshrc.count('# rxr'), 1)
+
+        backups = self.backups()
+        self.assertEqual(len(backups), 4)
+        for b in backups:
+            self.assertEqual(stat.S_IMODE(os.stat(b).st_mode), 0o600)
+        with open([b for b in backups if 'codex' in b][0], 'rb') as f:
+            self.assertEqual(f.read(), self.original['codex'][0])
+
+        installed = self.snapshot()
+        out = self.install()
+        self.assertNotIn('added', out)
+        self.assertNotIn('updated', out)
+        self.assertNotIn('approve', out, 'nothing new to approve')
+        self.assertEqual(self.snapshot(), installed)
+        self.assertEqual(len(self.backups()), 4, 'no change, no backup')
+
+        out = self.install('uninstall', '--dry-run')
+        self.assertIn('would remove', out)
+        self.assertEqual(self.snapshot(), installed)
+
+        out = self.install('uninstall')
+        self.assertIn('removed', out)
+        self.assertEqual(self.snapshot(), self.original, 'uninstall removes exactly what install added')
+        self.assertFalse(os.path.exists(self.sb.data))
+
+        out = self.install('uninstall')
+        self.assertNotIn('removed', out)
+        self.assertEqual(self.snapshot(), self.original)
+
+    def test_moved_install_replaces_in_place(self):
+        self.install()
+        codex_before = self.json('codex')
+        rc, out, err = self.sb.install(env={'XDG_DATA_HOME': os.path.join(self.sb.root, 'elsewhere')})
+        self.assertIn('updated', out)
+        codex = self.json('codex')
+        self.assertEqual(len(codex['hooks']['SessionStart']), len(codex_before['hooks']['SessionStart']))
+        self.assertIn('/elsewhere/rxr/rxr-core hook codex start', codex['hooks']['SessionStart'][1]['hooks'][0]['command'])
+        with open(self.files['zshrc']) as f:
+            self.assertEqual(f.read().count('# rxr'), 1)
+
+    def test_missing_agents_are_skipped(self):
+        sb = Sandbox(xdg=False)
+        try:
+            rc, out, err = sb.install()
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out.count('skipped'), 3)
+            for d in ('.claude', '.codex', '.gemini'):
+                self.assertFalse(os.path.exists(os.path.join(sb.home, d)))
+            self.assertTrue(os.path.exists(os.path.join(sb.home, '.zshrc')))
+        finally:
+            sb.cleanup()
+
+    def test_invalid_json_is_left_alone(self):
+        with open(self.files['codex'], 'w') as f:
+            f.write('{not json ' + CANARY)
+        out = self.install()
+        self.assertIn('not valid JSON', out)
+        with open(self.files['codex']) as f:
+            self.assertEqual(f.read(), '{not json ' + CANARY)
+
+    def test_symlinked_zshrc_and_zdotdir(self):
+        zdot = os.path.join(self.sb.root, 'zdot')
+        os.makedirs(os.path.join(zdot, 'real'))
+        target = os.path.join(zdot, 'real', 'zshrc')
+        with open(target, 'w') as f:
+            f.write(ZSHRC)
+        os.symlink(target, os.path.join(zdot, '.zshrc'))
+        rc, out, err = self.sb.install(env={'ZDOTDIR': zdot})
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(os.path.islink(os.path.join(zdot, '.zshrc')), 'symlink kept')
+        with open(target) as f:
+            self.assertIn('# rxr', f.read())
+        with open(self.files['zshrc']) as f:
+            self.assertEqual(f.read(), ZSHRC, 'ZDOTDIR wins over HOME')
+
+    def commands(self, key):
+        with open(self.files[key], encoding='utf-8') as f:
+            return f.read().count('rxr-core')
+
+    def test_user_handler_sharing_our_group_survives(self):
+        user = {'type': 'command', 'command': 'echo mine'}
+        self.install()
+        claude = self.json('claude')
+        claude['hooks']['SessionStart'][1]['hooks'].append(user)  # the user's handler, in our group
+        claude['hooks']['SessionEnd'][0]['hooks'].insert(0, dict(user))
+        write_json(self.files['claude'], claude)
+
+        out = self.install()
+        self.assertNotIn('updated', out)
+        self.assertEqual(self.json('claude'), claude, 'reinstall keeps the mixed group as it is')
+
+        rc, out, err = self.sb.install(env={'XDG_DATA_HOME': os.path.join(self.sb.root, 'elsewhere')})
+        self.assertEqual(rc, 0, err)
+        moved = self.json('claude')
+        group = moved['hooks']['SessionStart'][1]['hooks']
+        self.assertEqual(len(moved['hooks']['SessionStart']), 2)
+        self.assertIn('/elsewhere/rxr/rxr-core hook claude start', group[0]['command'])
+        self.assertEqual(group[1], user, 'user handler kept, in its place')
+        self.assertEqual(moved['hooks']['SessionEnd'][0]['hooks'][0], user)
+        self.assertIn('/elsewhere/', moved['hooks']['SessionEnd'][0]['hooks'][1]['command'])
+
+        self.install('uninstall')
+        after = self.json('claude')
+        self.assertEqual(after['hooks']['SessionStart'],
+                         [CLAUDE['hooks']['SessionStart'][0], {'hooks': [user]}])
+        self.assertEqual(after['hooks']['SessionEnd'], [{'hooks': [user]}])
+        self.assertEqual(self.commands('claude'), 0, 'no dangling rxr handler')
+        self.assertEqual(self.commands('codex'), 0)
+
+    def test_our_handler_inside_a_user_group_is_updated_in_place(self):
+        claude = json.loads(json.dumps(CLAUDE))
+        claude['hooks']['SessionStart'][0]['hooks'].append(
+            {'type': 'command', 'command': '/old/place/rxr-core hook claude start'})
+        write_json(self.files['claude'], claude)
+        self.install()
+        ss = self.json('claude')['hooks']['SessionStart']
+        self.assertEqual(len(ss), 1, 'no second group added')
+        self.assertEqual(ss[0]['matcher'], 'startup')
+        self.assertEqual(ss[0]['hooks'][0], CLAUDE['hooks']['SessionStart'][0]['hooks'][0])
+        self.assertEqual(ss[0]['hooks'][1]['command'], '%s hook claude start' % os.path.join(self.sb.data, 'rxr-core'))
+        self.install('uninstall')
+        self.assertEqual(self.json('claude')['hooks']['SessionStart'], CLAUDE['hooks']['SessionStart'])
+
+    def test_handlers_whose_command_is_not_a_string_are_not_ours(self):
+        odd = [{'type': 'command', 'command': 42}, {'type': 'command', 'command': None},
+               {'type': 'command', 'command': ['rxr-core', 'hook', 'claude', 'start']}, {'type': 'command'}]
+        for key in ('claude', 'codex'):
+            d = self.json(key)
+            d['hooks']['SessionStart'].append({'hooks': [dict(h) for h in odd]})
+            d['hooks']['SessionEnd'] = [{'hooks': [dict(h) for h in odd]}]
+            write_json(self.files[key], d)
+        self.original = self.snapshot()
+        self.install()
+        for key in ('claude', 'codex'):
+            hooks = self.json(key)['hooks']
+            self.assertEqual(hooks['SessionStart'][-2]['hooks'], odd, key + ': left as they are')
+            self.assertEqual(hooks['SessionEnd'][0]['hooks'], odd, key)
+            self.assertEqual(len(hooks['SessionEnd']), 2, key + ': ours added next to them')
+        self.assertNotIn('would', self.install('--dry-run'), 'and they do not count as ours next time')
+        self.install('uninstall')
+        self.assertEqual(self.snapshot(), self.original)
+
+    def test_state_and_backup_permissions(self):
+        self.install()
+        backups = os.path.join(self.sb.state, '.backups')
+        self.assertEqual(stat.S_IMODE(os.stat(self.sb.state).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(backups).st_mode), 0o700)
+        self.assertNotEqual(stat.S_IMODE(os.stat(os.path.dirname(self.sb.state)).st_mode), 0o700,
+                            'parents are created normally')
+        os.chmod(self.sb.state, 0o755)
+        os.chmod(backups, 0o755)
+        out = self.install('uninstall')
+        self.assertEqual(stat.S_IMODE(os.stat(self.sb.state).st_mode), 0o700, 'narrowed again')
+        self.assertEqual(stat.S_IMODE(os.stat(backups).st_mode), 0o700)
+        for b in self.backups():
+            self.assertEqual(stat.S_IMODE(os.stat(b).st_mode), 0o600)
+        self.assertIn('backups kept: ~/.local/state/rxr/.backups/ (%d files)' % len(self.backups()), out)
+        self.assertEqual(len(self.backups()), 8, 'uninstall leaves the backups')
+
+    def test_old_python_is_refused(self):
+        import contextlib
+        import importlib.machinery
+        import importlib.util
+        import io
+        import sys
+        from unittest import mock
+        from helpers import INSTALL
+        sys.dont_write_bytecode = True
+        with mock.patch.dict(os.environ, self.sb.env, clear=True):
+            loader = importlib.machinery.SourceFileLoader('rxr_install', INSTALL)
+            mod = importlib.util.module_from_spec(importlib.util.spec_from_loader('rxr_install', loader))
+            loader.exec_module(mod)
+            self.assertTrue(mod.python_ok())
+            mod.python_ok = lambda: False
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                rc = mod.main([])
+        self.assertEqual(rc, 1)
+        self.assertIn('Python 3.9 or newer', err.getvalue())
+        self.assertFalse(os.path.exists(self.sb.data))
+        self.assertFalse(os.path.exists(self.sb.state))
+        self.assertEqual(self.snapshot(), self.original)
+
+    def test_failed_target_is_reported_and_others_go_on(self):
+        with open(self.files['claude'], 'wb') as f:
+            f.write(b'{"x": "\xff' + CANARY.encode() + b'"}')
+        os.remove(self.files['codex'])
+        os.makedirs(self.files['codex'])  # reading it raises IsADirectoryError
+        rc, out, err = self.sb.install()
+        self.assertEqual(rc, 1)
+        self.assertNotIn(CANARY, out + err)
+        self.assertIn('~/.claude/settings.json', err)
+        self.assertIn('failed: UnicodeDecodeError', err)
+        self.assertIn('~/.codex/hooks.json', err)
+        self.assertIn('failed: IsADirectoryError', err)
+        self.assertIn('rxr', self.json('agy'), 'agy still installed')
+        with open(self.files['zshrc']) as f:
+            self.assertIn('# rxr', f.read(), 'zshrc still installed')
+        self.assertTrue(os.path.isfile(os.path.join(self.sb.data, 'rxr-core')))
+        with open(self.files['claude'], 'rb') as f:
+            self.assertIn(b'\xff', f.read(), 'failed file untouched')
+
+    @unittest.skipUnless(shutil.which('zsh'), 'needs zsh')
+    def test_zdotdir_from_zshenv(self):
+        with open(os.path.join(self.sb.home, '.zshenv'), 'w') as f:
+            f.write('ZDOTDIR=$HOME/zd\n')
+        self.install()
+        with open(os.path.join(self.sb.home, 'zd', '.zshrc')) as f:
+            self.assertIn('# rxr', f.read())
+        with open(self.files['zshrc']) as f:
+            self.assertEqual(f.read(), ZSHRC, '$HOME/.zshrc is not the rc file here')
+
+    def test_uninstall_deletes_files_install_created(self):
+        sb = Sandbox(xdg=False)
+        try:
+            h = sb.home
+            for d in ('.claude', '.codex', os.path.join('.gemini', 'antigravity-cli')):
+                os.makedirs(os.path.join(h, d))
+            write_json(os.path.join(h, '.codex', 'hooks.json'), {})  # the user's own, empty: stays
+            made = [os.path.join(h, '.claude', 'settings.json'), os.path.join(h, '.gemini', 'config', 'hooks.json'),
+                    os.path.join(h, '.zshrc')]
+            manifest = os.path.join(sb.state, 'install-manifest.json')
+
+            def run(*a):
+                rc, out, err = sb.install(*a)
+                self.assertEqual(rc, 0, err)
+                return out
+
+            run()
+            self.assertTrue(all(os.path.isfile(p) for p in made))
+            with open(manifest) as f:
+                self.assertEqual(sorted(json.load(f)['created']), sorted(made))
+            self.assertIn('would delete', run('uninstall', '--dry-run'))
+            self.assertTrue(all(os.path.isfile(p) for p in made))
+            self.assertIn('deleted', run('uninstall'))
+            self.assertFalse(any(os.path.exists(p) for p in made))
+            self.assertFalse(os.path.exists(manifest))
+            with open(os.path.join(h, '.codex', 'hooks.json')) as f:
+                self.assertEqual(json.load(f), {})
+
+            run()  # the user then adds content of their own: those files stay
+            with open(made[0]) as f:
+                d = json.load(f)
+            d['model'] = 'x'
+            write_json(made[0], d)
+            with open(made[2], 'a') as f:
+                f.write('alias k=ls\n')
+            run('uninstall')
+            with open(made[0]) as f:
+                self.assertEqual(json.load(f), {'model': 'x'})
+            with open(made[2]) as f:
+                self.assertEqual(f.read(), 'alias k=ls\n')
+            self.assertFalse(os.path.exists(made[1]))
+        finally:
+            sb.cleanup()
+
+    def test_home_behind_a_symlink_prints_tilde(self):
+        """HOME a symlink (macOS /tmp, a dotfiles manager): a directory install made is
+        remembered by its real path, and uninstall still names it ~/..."""
+        link = os.path.join(self.sb.root, 'home-link')
+        os.symlink(self.sb.home, link)
+        made = os.path.dirname(self.files['agy'])
+        shutil.rmtree(made)  # install creates ~/.gemini/config, uninstall deletes it again
+        rc, out, err = self.sb.install(env={'HOME': link})
+        self.assertEqual(rc, 0, err)
+        with open(os.path.join(self.sb.state, 'install-manifest.json')) as f:
+            self.assertIn(made, json.load(f)['dirs'])  # by its real path, unlike ~/.local
+        rc, out, err = self.sb.install('uninstall', env={'HOME': link})
+        self.assertEqual(rc, 0, err)
+        deleted = [ln.split()[0] for ln in out.splitlines() if 'deleted' in ln]
+        self.assertTrue(deleted, out)
+        self.assertEqual([p for p in deleted if not p.startswith('~/')], [], out)
+
+    def test_claude_config_dir(self):
+        cfg = os.path.join(self.sb.root, 'claude-cfg')
+        os.makedirs(cfg)
+        env = {'CLAUDE_CONFIG_DIR': cfg}
+        rc, out, err = self.sb.install(env=env)
+        self.assertEqual(rc, 0, err)
+        with open(os.path.join(cfg, 'settings.json')) as f:
+            self.assertIn('hook claude start', f.read())
+        self.assertEqual(self.snapshot()['claude'], self.original['claude'], '~/.claude is not the config dir here')
+        rc, out, err = self.sb.install('uninstall', env=env)
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(os.path.exists(os.path.join(cfg, 'settings.json')), 'created by install, now empty')
+        self.assertTrue(os.path.isdir(cfg), 'the user\'s config dir stays')
+
+    def test_symlinked_config_prints_the_path_given(self):
+        real = os.path.join(self.sb.root, 'dotfiles', 'claude-settings.json')
+        os.makedirs(os.path.dirname(real))
+        os.replace(self.files['claude'], real)
+        os.symlink(real, self.files['claude'])
+        out = self.install()
+        backup = [ln for ln in out.splitlines() if 'backup:' in ln and 'claude' in ln]
+        self.assertEqual(len(backup), 1, out)
+        self.assertTrue(backup[0].startswith('~/.claude/settings.json '), backup[0])
+        self.assertNotIn('dotfiles', out)
+        self.assertTrue(os.path.islink(self.files['claude']), 'symlink kept')
+        with open(real) as f:
+            self.assertIn('hook claude start', f.read(), 'the real file is written')
+        with open([b for b in self.backups() if 'claude' in b][0], 'rb') as f:
+            self.assertEqual(f.read(), self.original['claude'][0], 'the real file is backed up')
+
+    def test_uninstall_removes_empty_dirs_install_created(self):
+        sb = Sandbox(xdg=False)
+        try:
+            os.makedirs(os.path.join(sb.home, '.gemini', 'antigravity-cli'))
+            zdot = os.path.join(sb.home, 'zd', 'deep')
+            env = {'ZDOTDIR': zdot}
+            rc, out, err = sb.install(env=env)
+            self.assertEqual(rc, 0, err)
+            with open(os.path.join(sb.state, 'install-manifest.json')) as f:
+                dirs = json.load(f)['dirs']
+            for d in (os.path.join(sb.home, '.gemini', 'config'), zdot, os.path.dirname(zdot), sb.data):
+                self.assertIn(d, dirs)
+            self.assertNotIn(os.path.join(sb.home, '.gemini'), dirs, 'existed before')
+            keep = os.path.join(sb.home, 'zd', 'mine')
+            with open(keep, 'w') as f:
+                f.write('x')
+            rc, out, err = sb.install('uninstall', env=env)
+            self.assertEqual(rc, 0, err)
+            self.assertFalse(os.path.exists(os.path.join(sb.home, '.gemini', 'config')))
+            self.assertFalse(os.path.exists(zdot))
+            self.assertTrue(os.path.isfile(keep), 'a dir holding a file of the user stays, and the file')
+            self.assertTrue(os.path.isdir(os.path.join(sb.home, '.gemini', 'antigravity-cli')))
+            self.assertFalse(os.path.exists(os.path.join(sb.home, '.local', 'share')))
+            self.assertTrue(os.path.isdir(sb.state), 'records stay')
+            self.assertFalse(os.path.exists(os.path.join(sb.state, 'install-manifest.json')))
+        finally:
+            sb.cleanup()
+
+    def test_uninstall_keeps_code_while_a_target_is_unclean(self):
+        self.install()
+        bad = '{"hooks": {"SessionStart": [{"hooks": [{"command": "%s hook claude start"}]}]}, %s' % (
+            os.path.join(self.sb.data, 'rxr-core'), CANARY)
+        with open(self.files['claude'], 'w') as f:
+            f.write(bad)
+        rc, out, err = self.sb.install('uninstall')
+        self.assertEqual(rc, 1)
+        self.assertNotIn(CANARY, out + err)
+        self.assertIn('not valid JSON', out)
+        self.assertIn('~/.claude/settings.json', err)
+        self.assertIn('needs manual cleanup', err)
+        self.assertIn('~/.local/share/rxr/ kept', err)
+        self.assertTrue(os.path.isfile(os.path.join(self.sb.data, 'rxr-core')), 'code kept')
+        self.assertTrue(os.path.isfile(os.path.join(self.sb.data, 'rxr.zsh')))
+        self.assertEqual(self.snapshot()['codex'], self.original['codex'], 'clean targets are cleaned')
+        with open(self.files['claude']) as f:
+            self.assertEqual(f.read(), bad, 'unclean file untouched')
+
+        write_json(self.files['claude'], CLAUDE)  # the user cleaned it by hand
+        self.install('uninstall')
+        self.assertFalse(os.path.exists(self.sb.data), 'now the code goes')
+
+    def test_chinese_output(self):
+        rc, out, err = self.sb.install('--dry-run', env={'LANG': 'zh_CN.UTF-8'})
+        self.assertIn('将添加', out)
+        self.assertIn('演习', out)
+
+    # ------------------------------------------------------------ interpreter pin
+
+    def first_line(self):
+        with open(os.path.join(self.sb.data, 'rxr-core'), 'rb') as f:
+            return f.read().split(b'\n', 1)
+
+    @unittest.skipUnless(os.access('/usr/bin/python3', os.X_OK), 'needs /usr/bin/python3')
+    def test_python_pin(self):
+        with open(CORE, 'rb') as f:
+            src_first, src_rest = f.read().split(b'\n', 1)
+        self.assertEqual(src_first, b'#!/usr/bin/env -S python3 -IB')
+        out = self.install('--python', '/usr/bin/python3')
+        self.assertIn('#!/usr/bin/python3', out)
+        self.assertEqual(self.first_line(), [b'#!/usr/bin/python3 -IB', src_rest], 'only the first line differs')
+        installed = self.snapshot()
+
+        for args in (('--python', '/usr/bin/python3'), ('--python=/usr/bin/python3', '--dry-run')):
+            out = self.install(*args)
+            self.assertNotIn('add', out.replace('already', ''), 'same interpreter: nothing to do')
+            self.assertNotIn('update', out)
+        self.assertEqual(self.snapshot(), installed)
+
+        link = os.path.join(self.sb.root, 'pins', 'python3')  # a symlink is pinned as given, never resolved
+        os.makedirs(os.path.dirname(link))
+        os.symlink('/usr/bin/python3', link)  # keeps the name: /usr/bin/python3 dispatches on it
+        out = self.install('--python', link, '--dry-run')
+        self.assertEqual([ln.split()[0] for ln in out.splitlines() if 'would' in ln], ['~/.local/share/rxr/rxr-core'])
+        out = self.install('--python', link)
+        self.assertEqual(self.first_line()[0], b'#!' + link.encode() + b' -IB')
+        self.assertEqual([ln.split()[0] for ln in out.splitlines() if 'updated' in ln], ['~/.local/share/rxr/rxr-core'])
+        self.assertEqual(self.snapshot(), installed, 'hook commands and ~/.zshrc do not change')
+        rc, out, err = self.sb.run([os.path.join(self.sb.data, 'rxr-core'), 'version'])
+        self.assertEqual((rc, out), (0, 'rxr 0.1.0\n'), err)
+
+    def test_python_default_is_the_running_interpreter(self):
+        rc, out, err = self.sb.run([sys.executable, '-IB', os.path.join(REPO, 'install.py')], block=None)
+        self.assertEqual(rc, 0, err)
+        probe = subprocess.run([sys.executable, '-IB', '-c', 'import sys; print(sys.executable)'],
+                               capture_output=True, text=True, env=self.sb.env).stdout.strip()
+        self.assertEqual(self.first_line()[0], ('#!%s -IB' % probe).encode())
+
+    def test_pinned_core_ignores_python3_on_path(self):
+        """A project whose version manager names a Python that is not installed: `python3` on PATH fails there."""
+        self.sb.fake('python3', '#!/bin/sh\necho "shim: version 3.0.1 is not installed" >&2\nexit 127\n')
+        rc, out, err = self.sb.run([CORE, 'version'])
+        self.assertNotEqual(rc, 0, 'the env shebang hits the broken python3')
+        rc, out, err = self.sb.run([sys.executable, '-IB', os.path.join(REPO, 'install.py'),
+                                    '--python', sys.executable], block=None)
+        self.assertEqual(rc, 0, err)
+        rc, out, err = self.sb.run([os.path.join(self.sb.data, 'rxr-core'), 'version'])
+        self.assertEqual((rc, out), (0, 'rxr 0.1.0\n'), err)
+        rc, out, err = self.sb.run([os.path.join(self.sb.data, 'rxr-core'), 'hook', 'agy', 'start'], stdin='{}')
+        self.assertEqual((rc, out), (0, '{}\n'), err)
+
+    def test_bad_python_is_refused(self):
+        not_exec = os.path.join(self.sb.root, 'python-not-exec')
+        with open(not_exec, 'w') as f:
+            f.write('#!/bin/sh\n')
+        old = self.sb.fake('python3.8', '#!/bin/sh\necho 3.8\n')
+        junk = self.sb.fake('not-python', '#!/bin/sh\necho hello\n')
+        spaced = os.path.join(self.sb.root, 'a dir', 'python3')
+        os.makedirs(os.path.dirname(spaced))
+        os.symlink(sys.executable, spaced)
+        for arg, needle in ((not_exec, 'cannot use'), (os.path.join(self.sb.root, 'nope'), 'cannot use'),
+                            ('no-such-python-xyz', 'cannot use'), (junk, 'cannot use'), (spaced, 'cannot use'),
+                            (old, 'needs Python 3.9 or newer, %s is 3.8' % old), ('', 'cannot use')):
+            rc, out, err = self.sb.install('--python', arg)
+            self.assertEqual(rc, 1, arg)
+            self.assertIn(needle, err, arg)
+            self.assertEqual(out, '', arg)
+        rc, out, err = self.sb.install('--python', 'python3.8', '--dry-run')  # a bare name: looked up on PATH
+        self.assertIn('%s is 3.8' % old, err)
+        self.assertEqual(self.snapshot(), self.original)
+        self.assertFalse(os.path.exists(self.sb.data))
+        self.assertFalse(os.path.exists(self.sb.state))
+        for args in (('--python',), ('uninstall', '--python', sys.executable)):
+            rc, out, err = self.sb.install(*args)
+            self.assertEqual(rc, 2, args)
+            self.assertIn('usage', err)
+
+    @unittest.skipUnless(shutil.which('make'), 'needs make')
+    def test_makefile_pins_only_a_given_python(self):
+        def plan(*args, env=None):
+            e = {k: v for k, v in self.sb.env.items()}
+            e.update(env or {})
+            return subprocess.run(['make', '-s', '-n', '-C', REPO] + list(args), capture_output=True,
+                                  text=True, env=e).stdout
+        self.assertNotIn('--python', plan('install'))
+        self.assertIn("python3 -B install.py \n", plan('install'))
+        self.assertIn("/usr/bin/python3 -B install.py --python '/usr/bin/python3'", plan('install', 'PYTHON=/usr/bin/python3'))
+        self.assertIn("--python '/opt/py' --dry-run", plan('dry-run', env={'PYTHON': '/opt/py'}))
+        self.assertNotIn('--python', plan('uninstall', 'PYTHON=/usr/bin/python3'))
+
+    def test_bad_arguments(self):
+        rc, out, err = self.sb.install('frobnicate')
+        self.assertEqual(rc, 2)
+        self.assertIn('usage', err)
+        rc, out, err = self.sb.install('--help')
+        self.assertEqual(rc, 0)
+        self.assertIn('uninstall', out)
+        self.assertFalse(os.path.exists(self.sb.data))
+
+
+if __name__ == '__main__':
+    unittest.main()

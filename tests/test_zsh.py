@@ -1,0 +1,398 @@
+"""rxr.zsh without a terminal: preexec / finish write the record the way rxr-core reads it."""
+import os
+import signal
+import stat
+import subprocess
+import sys
+import time
+import unittest
+
+from helpers import BLOCK_A, DEAD, SID_A, SID_C, Sandbox, load_core, row, stand_in
+
+RUN = '''
+source "$RXR_ZSH"
+for c rc in "$@"; do
+  _rxr_preexec "$c" "$c" "$c"
+  [[ -n $_rxr_cur ]] && _rxr_finish $_rxr_cur $rc
+  _rxr_cur=
+done
+'''
+
+
+class Zsh(unittest.TestCase):
+    def setUp(self):
+        self.sb = Sandbox()
+
+    def tearDown(self):
+        self.sb.cleanup()
+
+    def zsh(self, script, *args, interactive=True, **kw):
+        flags = '-fic' if interactive else '-fc'
+        return self.sb.run(['/bin/zsh', flags, script, 'zsh'] + list(args),
+                           env=dict({'RXR_ZSH': self.sb.zsh_src}, **kw.pop('env', {})), **kw)
+
+    def test_keeps_the_newest_three_commands(self):
+        args = []
+        for i in range(5):
+            args += ['echo %d' % i, '0']
+        args[-1] = '1'
+        rc, out, err = self.zsh(RUN, *args)
+        self.assertEqual(rc, 0, err)
+        rows = self.sb.read_rows()
+        self.assertEqual([r[12] for r in rows], ['echo 2', 'echo 3', 'echo 4'])
+        self.assertTrue(all(len(r) == 14 and r[13] == '1' for r in rows))
+        self.assertEqual([r[3] for r in rows], ['exit'] * 3)
+        self.assertEqual(rows[-1][4], '1')
+        now = int(time.time())
+        for r in rows:
+            self.assertTrue(r[1].isdigit() and abs(int(r[1]) - now) < 60, 'whole seconds')
+            self.assertRegex(r[0], r'^\d+\.\d+$')
+
+    def test_same_command_same_dir_is_one_row(self):
+        self.zsh(RUN, 'git status', '0', 'git status', '1', 'git status', '0')
+        rows = self.sb.read_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0][12], rows[0][13], rows[0][3], rows[0][4]), ('git status', '3', 'exit', '0'))
+
+    def test_same_command_other_dir_stays_apart(self):
+        a, b = os.path.join(self.sb.root, 'a'), os.path.join(self.sb.root, 'b')
+        os.makedirs(a)
+        os.makedirs(b)
+        script = RUN.replace('  _rxr_preexec', "  [[ $c == 'cd '* ]] && { eval $c; continue }\n  _rxr_preexec")
+        self.zsh(script, 'cd ' + a, '0', 'make', '0', 'cd ' + b, '0', 'make', '0', 'cd ' + a, '0', 'make', '0')
+        rows = self.sb.read_rows()
+        self.assertEqual([(r[9], r[13]) for r in rows], [(b, '1'), (a, '2')])
+
+    def test_distinct_commands_capped_at_three(self):
+        self.zsh(RUN, *[x for c in 'abacda' for x in ('echo ' + c, '0')])
+        rows = self.sb.read_rows()
+        self.assertEqual([(r[12], r[13]) for r in rows], [('echo c', '1'), ('echo d', '1'), ('echo a', '3')])
+
+    def test_merge_is_literal_and_carries_old_counts(self):
+        self.sb.write_records(['\t'.join(['h1.1', '100', '100', 'exit', '0', 'cmd', '-', '1', '-', self.sb.home,
+                                           '-', '-', 'ls', '4']),
+                               '\t'.join(['1.2', '101', '101', 'exit', '0', 'cmd', '-', '1', '-', self.sb.home,
+                                           '-', '-', 'ls *'])])
+        self.zsh(RUN, 'ls', '0', 'ls ?', '0')
+        rows = self.sb.read_rows()
+        self.assertEqual([(r[12], r[13:]) for r in rows], [('ls *', []), ('ls', ['5']), ('ls ?', ['1'])])
+
+    def test_at_most_ten_rows(self):
+        args = []
+        for i in range(12):
+            args += ['aider --n %d' % i, '0']
+        self.zsh(RUN, *args)
+        rows = self.sb.read_rows()
+        self.assertEqual(len(rows), 10)
+        self.assertEqual(rows[-1][12], 'aider --n 11')
+        self.assertEqual({r[5] for r in rows}, {'aider'})
+
+    def test_leading_space_and_rxr_are_not_recorded(self):
+        self.zsh(RUN, ' secret thing', '0', 'rxr -a', '0', 'rxr resume x', '0')
+        rows = self.sb.read_rows()
+        self.assertEqual([r[12] for r in rows], ['rxr resume x'])
+
+    def test_signal_is_recorded(self):
+        self.zsh(RUN, 'sleep 100', '143')
+        self.assertEqual(self.sb.read_rows()[0][3:5], ['sig', '143'])
+
+    def test_state_dir_is_private_and_xdg(self):
+        self.zsh(RUN)
+        st = os.stat(self.sb.state)
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o700)
+        self.assertTrue(self.sb.state.startswith(self.sb.root + '/xdg/'))
+
+    def test_relative_xdg_state_home_is_ignored(self):
+        self.zsh(RUN, 'ls', '0', env={'XDG_STATE_HOME': 'relative/dir'})
+        self.assertTrue(os.path.isfile(os.path.join(self.sb.home, '.local/state/rxr', BLOCK_A[6:])))
+
+    def test_only_interactive_rex_shells(self):
+        rc, out, err = self.zsh('source "$RXR_ZSH"; print ${+_rxr_file}', interactive=False)
+        self.assertEqual(out.strip(), '0')
+        rc, out, err = self.zsh('source "$RXR_ZSH"; print ${+_rxr_file}', block=None)
+        self.assertEqual(out.strip(), '0')
+        rc, out, err = self.zsh('source "$RXR_ZSH"; print ${+_rxr_file}')
+        self.assertEqual(out.strip(), '1')
+
+    def test_odd_block_id_is_not_a_pane(self):
+        for block in ('block:../escape', 'block:a.b', 'block:-x', 'block:', 'rxrtest-aaaaaaaa'):
+            rc, out, err = self.zsh('source "$RXR_ZSH"; print ${+_rxr_file}', block=block)
+            self.assertEqual(out.strip(), '0', block)
+        self.assertFalse(os.path.exists(self.sb.state))
+
+    def test_runs_the_core_pinned_to_the_test_python(self):
+        rc, out, err = self.zsh('source "$RXR_ZSH"; print -r -- $_rxr_bin')
+        self.assertEqual(out.strip(), self.sb.core_bin)
+        with open(self.sb.core_bin) as f:
+            self.assertEqual(f.readline(), '#!%s -IB\n' % sys.executable)
+
+    def test_rex_restore_wrapper(self):
+        script = '''
+source "$RXR_ZSH"
+f=( "${(@ps:\t:)$(<$_rxr_file)}" )
+print -r -- "$f[4]|$f[8]|$f[13]|$$"
+_rxr_boot_check
+f=( "${(@ps:\t:)$(<$_rxr_file)}" )
+print -r -- "$f[4]|$f[5]"
+'''
+        rc, out, err = self.sb.run(['/bin/zsh', '-fic', script, 'rex-run', '/bin/zsh', '-zsh', 'sleep', '1'],
+                                   env={'RXR_ZSH': self.sb.zsh_src})
+        first, second = out.strip().split('\n')
+        state, spid, cmd, pid = first.split('|')
+        self.assertEqual((state, cmd, spid), ('run', 'sleep 1', pid))
+        self.assertEqual(second, 'exit|-', 'the exec\'d shell closes what the wrapper ran')
+
+    def test_secret_looking_line_is_stored_masked(self):
+        self.zsh(RUN, 'export API_TOKEN=abc123', '0')
+        self.assertEqual(self.sb.read_rows()[0][12], 'export [hidden]')
+        self.assertNotIn(b'abc123', self.sb.read_bytes())
+
+    def test_masking_agrees_with_rxr_core(self):
+        core = load_core(self.sb)
+        samples = ['ls -la', 'git log --oneline', 'claude --resume ' + SID_A, 'rxr resume ' + SID_A,
+                   'export API_TOKEN=abc123', 'FOO=1 curl -u a:b https://x/' + 'A' * 24,
+                   'mysql --password=hunter2', 'echo PassWord', 'ssh-add ~/.ssh/id', 'echo ' + 'b' * 19,
+                   'curl ' + 'A' * 15 + SID_A, 'curl %sBBBBBBBBBB' % SID_A, 'echo %s,%s' % (SID_A, SID_C)]
+        script = r'''
+source "$RXR_ZSH"
+local -a lines f
+for c in "$@"; do
+  _rxr_preexec "$c" "$c" "$c"
+  lines=( "${(@f)$(<$_rxr_file)}" ); f=( "${(@ps:\t:)lines[-1]}" )
+  print -r -- "$f[13]"
+done
+'''
+        rc, out, err = self.zsh(script, *samples)
+        self.assertEqual(rc, 0, err)
+        stored = out.splitlines()
+        self.assertEqual(len(stored), len(samples), err)
+        for cmd, got in zip(samples, stored):
+            hidden = core.mask(cmd) != cmd
+            want = core.words_of(cmd)[0].rsplit('/', 1)[-1] + ' [hidden]' if hidden else cmd
+            self.assertEqual(got, want, cmd)
+
+    def test_finish_waits_for_the_lock_rxr_core_holds(self):
+        """rxr-core holds the pane's lock for a load, change and save; precmd's finish waits
+        for it instead of writing in between and having its exit status undone."""
+        import threading
+        self.sb.write_records([row('777.1', 100, state='run', spid=777, cmd='make')])
+        core = load_core(self.sb)
+        path = self.sb.path()
+        done = []
+        script = 'source "$RXR_ZSH"; _rxr_finish 777.1 2'
+        with core.locked(core.lock_file(path)):
+            entries = core.load(path)
+            th = threading.Thread(target=lambda: done.append(self.zsh(script)))
+            th.start()
+            time.sleep(0.5)  # zsh waits meanwhile
+            self.assertEqual(done, [], 'still waiting for the lock')
+            entries.append(dict(entries[0], key='h5.1', t0='101', t1='101', kind='pi', sid=SID_A, apid='5'))
+            core.save(path, entries)
+        th.join(10)
+        self.assertEqual(done[0][0], 0, done[0][2])
+        rows = self.sb.read_rows()
+        self.assertEqual([(r[0], r[3], r[4]) for r in rows], [('777.1', 'exit', '2'), ('h5.1', 'run', '0')],
+                         'both changes are there')
+        self.assertEqual(stat.S_IMODE(os.stat(core.lock_file(path)).st_mode), 0o600)
+
+    def test_a_stuck_lock_does_not_hang_the_prompt(self):
+        self.sb.write_records([row('777.1', 100, state='run', spid=777, cmd='make')])
+        lock = os.path.join(self.sb.state, '.lock-' + BLOCK_A[6:])
+        h = subprocess.Popen(['/bin/zsh', '-fc', 'zmodload zsh/system; : >> $1; zsystem flock $1; print held; sleep 30',
+                              'zsh', lock], stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(h.stdout.readline(), 'held\n')
+            t = time.monotonic()
+            rc, out, err = self.zsh('source "$RXR_ZSH"; _rxr_finish 777.1 0')
+            waited = time.monotonic() - t
+        finally:
+            h.kill()
+            h.wait()
+            h.stdout.close()
+        self.assertEqual(rc, 0, err)
+        self.assertLess(waited, 3)
+        self.assertEqual(self.sb.read_rows()[0][3], 'exit', 'written without the lock after a second')
+
+    def test_ctrl_c_in_rxr_resume_leaves_130(self):
+        """A real SIGINT to the shell's process group while rxr-core waits for a (stand-in)
+        Codex app-server: the shell sees $? = 130, as the README says, not zsh's 2."""
+        proj = os.path.join(self.sb.root, 'proj')
+        os.makedirs(proj)
+        self.sb.write_records([row('h%d.1' % DEAD, 100, kind='codex', sid=SID_C, state='run', apid=DEAD, cwd=proj)])
+        day = os.path.join(self.sb.home, '.codex', 'sessions', '2026', '11', '28')
+        os.makedirs(day)
+        rollout = os.path.join(day, 'rollout-2026-11-28T10-00-00-%s.jsonl' % SID_C)
+        open(rollout, 'w').close()
+        daemon_dir = os.path.join(self.sb.home, '.codex', 'app-server-daemon')
+        os.makedirs(daemon_dir)
+        daemon_argv = stand_in(os.path.join(daemon_dir, 'codex'))
+        script = ('source "$RXR_ZSH"; rxr resume %s; print -r -- "rc=$?"; rxr resume deadbeef-none; '
+                  'print -r -- "rc=$?"' % SID_C)
+        env = dict(self.sb.env, REX_BLOCK=BLOCK_A, RXR_ZSH=self.sb.zsh_src)
+        with open(rollout) as held:
+            daemon = subprocess.Popen(daemon_argv, stdin=held)
+        try:
+            p = subprocess.Popen(['/bin/zsh', '-fic', script], env=env, cwd=self.sb.home, text=True,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 start_new_session=True)
+            self.assertIn('waiting up to 90 s', p.stderr.readline())
+            os.killpg(p.pid, signal.SIGINT)  # what Ctrl-C at the terminal does
+            out, err = p.communicate(timeout=20)
+        finally:
+            daemon.kill()
+            daemon.wait()
+        self.assertEqual(out.splitlines(), ['rc=130', 'rc=1'], err)
+        self.assertIn('cancelled; nothing resumed', err)
+        self.assertNotIn('Traceback', err)
+
+    def test_history_ignore_is_not_recorded(self):
+        self.zsh(RUN, 'ls', '0', 'cd /tmp', '0', 'pwd', '0', env={'HISTORY_IGNORE': '(ls|cd *)'})
+        self.assertEqual([r[12] for r in self.sb.read_rows()], ['pwd'])
+
+    def test_control_characters_become_spaces(self):
+        self.zsh(RUN, 'echo a\u2028b\rc\u0085d\u2029e', '0')
+        data = self.sb.read_bytes()
+        for bad in ('\u2028', '\r', '\u0085', '\u2029'):
+            self.assertNotIn(bad.encode(), data)
+        rows = self.sb.read_rows()
+        self.assertEqual((len(rows), rows[0][12]), (1, 'echo a b c d e'))
+
+    def test_ctrl_z_status_is_this_systems(self):
+        script = '''
+source "$RXR_ZSH"
+_rxr_boot=0; _rxr_gc_maybe() { }
+print -r -- $_rxr_tstp
+_rxr_preexec vim vim vim
+(exit $_rxr_tstp); _rxr_precmd
+print -r -- ${_rxr_susp:+suspended}
+'''
+        rc, out, err = self.zsh(script)
+        self.assertEqual(out.split(), [str(128 + signal.SIGTSTP), 'suspended'], err)
+        self.assertEqual(self.sb.read_rows()[0][3], 'run', 'a stopped job is still running')
+
+    def test_prefill_comment_only_with_interactivecomments(self):
+        line = 'rxr resume %s  # claude --resume %s' % (SID_A, SID_A)
+        fake = self.sb.fake('fake-core', '#!/bin/sh\nprintf "H\\t%s\\nZ\\t%s\\n"\n' % (line, line))
+        script = '''
+source "$RXR_ZSH"
+setopt extendedglob
+[[ -n $IC ]] && setopt interactivecomments
+_rxr_bin=$FAKE
+_rxr_apply boot
+read -z buf
+print -r -- "Z=$buf"
+print -r -- "H=$(fc -ln -1)"
+rxr() { print -r -- "RAN $*" }
+eval -- "$buf"
+'''
+        rc, out, err = self.zsh(script, env={'FAKE': fake})
+        self.assertEqual(out.splitlines(), ['Z=rxr resume ' + SID_A, 'H=rxr resume ' + SID_A,
+                                            'RAN resume ' + SID_A], err)
+        rc, out, err = self.zsh(script, env={'FAKE': fake, 'IC': '1'})
+        self.assertEqual(out.splitlines(), ['Z=' + line, 'H=' + line, 'RAN resume ' + SID_A], err)
+
+    def test_inside_tmux_or_screen_does_nothing(self):
+        probe = 'source "$RXR_ZSH"; print ${+_rxr_file} ${+functions[_rxr_preexec]}'
+        for env in ({'TMUX': '/tmp/tmux-1/default,1,0'}, {'STY': '1.ttys001.host'}):
+            rc, out, err = self.zsh(probe, env=env)
+            self.assertEqual(out.split(), ['0', '0'], env)
+        self.assertFalse(os.path.exists(self.sb.state))
+
+    def test_state_dir_made_private(self):
+        os.makedirs(self.sb.state)
+        os.chmod(self.sb.state, 0o755)
+        self.zsh('umask 000; source "$RXR_ZSH"; _rxr_preexec ls ls ls')
+        self.assertEqual(stat.S_IMODE(os.stat(self.sb.state).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(self.sb.path()).st_mode), 0o600)
+
+    def test_gc_stamp_creates_the_dir(self):
+        self.zsh('source "$RXR_ZSH"; _rxr_bin=/usr/bin/true; _rxr_dir=$_rxr_dir/sub; _rxr_gc_maybe')
+        sub = os.path.join(self.sb.state, 'sub')
+        self.assertTrue(os.path.isfile(os.path.join(sub, '.gc-day')))
+        self.assertEqual(stat.S_IMODE(os.stat(sub).st_mode), 0o700)
+
+    def test_empty_listing_exits_zero(self):
+        rc, out, err = self.zsh('source "$RXR_ZSH"; rxr; print -r -- ui=$?; rxr -a; print -r -- all=$?')
+        self.assertEqual(out.split(), ['ui=0', 'all=0'])
+        self.assertIn('nothing recorded in this pane yet', err)
+        self.assertIn('nothing recorded yet', err)
+
+    def test_resume_without_id_prints_usage(self):
+        rc, out, err = self.zsh('source "$RXR_ZSH"; rxr resume; print -r -- rc=$?')
+        self.assertIn('usage: rxr resume <session ID>', err)
+        self.assertEqual(out.strip(), 'rc=2')
+
+    def test_a_refused_resume_leaves_the_pane_as_it_was(self):
+        """A typed (or prefilled) `rxr resume` that does not resume: no row stands in front
+        of the session the banner offered, whatever precmd records afterwards."""
+        before = row('h%d.1' % DEAD, int(time.time()) - 60, kind='codex', sid=SID_C, state='run',
+                     apid=DEAD, cmd='codex')
+        self.sb.write_records([before])
+        script = ('source "$RXR_ZSH"; _rxr_boot=0; _rxr_gc_maybe() { }; c="rxr resume deadbeef-gone"\n'
+                  '_rxr_preexec "$c" "$c" "$c"; rxr resume deadbeef-gone; _rxr_precmd')
+        rc, out, err = self.zsh(script)
+        self.assertIn('not found', err)
+        self.assertEqual(self.sb.read_rows(), [before.split('\t') + ['1']])
+
+    def test_a_refused_resume_in_a_new_pane_leaves_no_blank_line(self):
+        """The refused `rxr resume` was the pane's only row: the file is left empty, not
+        rewritten with a blank line, and the next shell's first prompt has nothing to show."""
+        script = ('source "$RXR_ZSH"; _rxr_boot=0; _rxr_gc_maybe() { }; c="rxr resume deadbeef-gone"\n'
+                  '_rxr_preexec "$c" "$c" "$c"; rxr resume deadbeef-gone; _rxr_precmd')
+        rc, out, err = self.zsh(script)
+        self.assertIn('not found', err)
+        self.assertEqual(self.sb.read_bytes(), b'')
+        rc, out, err = self.zsh('source "$RXR_ZSH"; _rxr_apply() { print -r -- called; }; _rxr_boot_check')
+        self.assertEqual(out, '')
+
+
+# Rex's own restore (preview.25+): zsh -ilc '<script>' rex-run <shell> <argv0> <command...>
+# runs the agent's resume command, then execs a shell with the same pid. With rxr.zsh
+# sourced from .zshrc, as installed, that shell's first prompt must stay quiet.
+REX_SCRIPT = '( "${@:3}" ); exec /bin/zsh -ic "$CHECK"'
+CHECK = '''
+_rxr_gc_maybe() { }
+_rxr_precmd
+read -z buf
+print -r -- "BUF=[$buf]"
+'''
+
+
+class RexRestore(unittest.TestCase):
+    def setUp(self):
+        self.sb = Sandbox()
+        with open(os.path.join(self.sb.home, '.zshrc'), 'w') as f:
+            f.write('unset HISTFILE\nsource %s\n' % self.sb.zsh_src)
+
+    def tearDown(self):
+        self.sb.cleanup()
+
+    def check(self, kind, sid, argv):
+        if kind == 'claude':
+            self.sb.transcript(sid)
+        self.sb.write_records([row('h%d.1' % DEAD, int(time.time()) - 60, kind=kind, sid=sid, state='run',
+                                   apid=DEAD, cmd=kind)])
+        env = {'CHECK': CHECK}
+        # control: a new shell in the pane (Rex restored only the pane) shows banner and prefill
+        rc, out, err = self.sb.run(['/bin/zsh', '-ic', CHECK], env=env)
+        self.assertIn('Before Rex restarted', err)
+        self.assertIn('BUF=[rxr resume %s]' % sid, out)
+        # Rex restored the agent itself: nothing
+        rc, out, err = self.sb.run(['/bin/zsh', '-ilc', REX_SCRIPT, 'rex-run', '/bin/zsh', '-zsh'] + argv,
+                                   env=env)
+        self.assertNotIn('Before Rex restarted', err)
+        self.assertIn('BUF=[]', out)
+        last = self.sb.read_rows()[-1]
+        self.assertEqual((last[3], last[12]), ('exit', ' '.join(argv)), 'the wrapper recorded its command')
+
+    def test_claude(self):
+        claude = self.sb.fake('claude', '#!/bin/sh\nexit 0\n')
+        self.check('claude', SID_A, [claude, '--resume', SID_A])
+
+    def test_not_claude_specific(self):
+        codex = self.sb.fake('codex', '#!/bin/sh\nexit 0\n')
+        self.check('codex', SID_C, [codex, 'resume', SID_C])
+
+
+if __name__ == '__main__':
+    unittest.main()
