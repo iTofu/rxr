@@ -128,6 +128,20 @@ class Zsh(unittest.TestCase):
         with open(self.sb.core_bin) as f:
             self.assertEqual(f.readline(), '#!%s -IB\n' % sys.executable)
 
+    def test_core_keeps_the_name_of_a_symlinked_dir(self):
+        """Sourced through Homebrew's opt/rxr symlink, rxr-core is named through it too:
+        `brew upgrade` deletes the directory the symlink pointed to, not the symlink."""
+        link = os.path.join(self.sb.root, 'opt')
+        os.symlink(self.sb.code, link)
+        rc, out, err = self.zsh('source "$LINK/rxr.zsh"; print -r -- $_rxr_bin', env={'LINK': link})
+        self.assertEqual(out.strip(), os.path.join(link, 'rxr-core'), err)
+
+    def test_setup_and_config_go_to_the_core(self):
+        fake = self.sb.fake('fake-core', '#!/bin/sh\nprintf "%s|" "$@"; echo\n')
+        rc, out, err = self.zsh('source "$RXR_ZSH"; _rxr_bin=$FAKE; rxr setup --remove; rxr config get lang',
+                                env={'FAKE': fake})
+        self.assertEqual(out.splitlines(), ['setup|--remove|', 'config|get|lang|'], err)
+
     def test_rex_restore_wrapper(self):
         script = '''
 source "$RXR_ZSH"

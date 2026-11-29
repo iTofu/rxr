@@ -23,7 +23,9 @@ typeset -g _rxr_dir=${${XDG_STATE_HOME:#[^/]*}:-$HOME/.local/state}/rxr
 typeset -g _rxr_file=$_rxr_dir/${REX_BLOCK#block:}
 typeset -g _rxr_lockf=$_rxr_dir/.lock-${REX_BLOCK#block:}   # shared with rxr-core: locked()
 typeset -g _rxr_lockfd=
-typeset -g _rxr_bin=${${(%):-%x}:A:h}/rxr-core
+# :a, not :A: through Homebrew's opt/rxr symlink, so `brew upgrade` (which deletes the old
+# version's directory) does not pull rxr-core away from a shell that is already open
+typeset -g _rxr_bin=${${(%):-%x}:a:h}/rxr-core
 typeset -g _rxr_cur=      # key of the entry the running command belongs to
 typeset -g _rxr_susp=     # key of the last job suspended with Ctrl-Z
 typeset -g _rxr_boot=1
@@ -242,7 +244,7 @@ _rxr_gc_maybe() {
 rxr() {
   case ${1-} in
     (resume) _rxr_resume "${@:2}" ;;
-    (config) "$_rxr_bin" config "${@:2}" ;;
+    (config|setup) "$_rxr_bin" "$@" ;;
     (-h|--help|help) "$_rxr_bin" help ;;
     (-V|--version) "$_rxr_bin" version ;;
     (*) _rxr_apply ui "$@" ;;

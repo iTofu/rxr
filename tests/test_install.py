@@ -2,13 +2,14 @@
 import glob
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
 import unittest
 
-from helpers import CORE, REPO, Sandbox, write_json
+from helpers import CORE, INSTALL, REPO, Sandbox, write_json
 
 CANARY = 'canary-value-7f3e'  # stands in for anything secret inside a config file
 
@@ -864,6 +865,275 @@ class NewAgents(unittest.TestCase):
         self.assertFalse(os.path.exists(self.oc_v2))
         self.assertFalse(os.path.exists(os.path.dirname(self.oc_v2)), 'plugins/rxr/ was created by install')
         self.assertTrue(os.path.isdir(plugins_dir), 'pre-existing plugins/ stays even when empty')
+
+
+TUI = {'$schema': 'https://opencode.ai/tui.json', 'plugin': ['oc-plugin-a']}
+AGENT_DIRS = ('.claude', '.codex', '.gemini/antigravity-cli', '.copilot', '.pi/agent', '.config/opencode')
+
+
+def tree(root, skip=()):
+    """{path under root: (bytes, mode)} of every file and symlink below root, but skip's subtrees."""
+    out = {}
+    for d, dirs, files in os.walk(root):
+        rel = os.path.relpath(d, root)
+        dirs[:] = [x for x in dirs if os.path.normpath(os.path.join(rel, x)) not in skip]
+        for name in files + [x for x in dirs if os.path.islink(os.path.join(d, x))]:
+            p = os.path.join(d, name)
+            if os.path.islink(p):
+                out[os.path.relpath(p, root)] = ('-> ' + os.readlink(p), None)
+            else:
+                with open(p, 'rb') as f:
+                    out[os.path.relpath(p, root)] = (f.read(), stat.S_IMODE(os.stat(p).st_mode))
+        out.update({os.path.relpath(os.path.join(d, x), root) + '/': (b'', None) for x in dirs})
+    return out
+
+
+def home_with_agents(sb):
+    """Every agent installed, each with a config of the user's own where it has one."""
+    h = sb.home
+    for d in AGENT_DIRS:
+        os.makedirs(os.path.join(h, d), exist_ok=True)
+    write_json(os.path.join(h, '.claude', 'settings.json'), CLAUDE)
+    write_json(os.path.join(h, '.codex', 'hooks.json'), CODEX)
+    write_json(os.path.join(h, '.gemini', 'config', 'hooks.json'), AGY)
+    write_json(os.path.join(h, '.config', 'opencode', 'tui.json'), TUI)
+    with open(os.path.join(h, '.zshrc'), 'w') as f:
+        f.write(ZSHRC)
+
+
+def entries(sb):
+    """What an install wrote into the agents' configs and ~/.zshrc, read back."""
+    h = sb.home
+
+    def load(*p):
+        with open(os.path.join(h, *p), encoding='utf-8') as f:
+            return json.load(f) if p[-1].endswith('.json') else f.read()
+    claude, codex = load('.claude', 'settings.json'), load('.codex', 'hooks.json')
+    return {
+        'claude': [claude['hooks'][ev][-1]['hooks'] for ev in ('SessionStart', 'SessionEnd')],
+        'codex': [codex['hooks'][ev][-1]['hooks'] for ev in ('SessionStart', 'SessionEnd')],
+        'agy': load('.gemini', 'config', 'hooks.json')['rxr'],
+        'copilot': load('.copilot', 'hooks', 'rxr.json'),
+        'pi': load('.pi', 'agent', 'extensions', 'rxr.ts'),
+        'opencode2': load('.config', 'opencode', 'plugins', 'rxr', 'tui.ts'),
+        'opencode1': load('.config', 'opencode', 'tui.json')['plugin'],
+        'zshrc': load('.zshrc').rstrip('\n').split('\n')[-1],
+    }
+
+
+def expected(code):
+    """The entries above for code running from the directory code, spelled out by hand: what
+    users' configs hold and Codex's /hooks approval is keyed on."""
+    core = code + '/rxr-core'
+    cmd = {'type': 'command', 'command': core + ' hook %s %s'}
+    return {
+        'claude': [[dict(cmd, command=core + ' hook claude start', timeout=5)],
+                   [dict(cmd, command=core + ' hook claude end', timeout=5)]],
+        'codex': [[dict(cmd, command=core + ' hook codex start', timeout=5)],
+                  [dict(cmd, command=core + ' hook codex end', timeout=3)]],
+        'agy': {ev: [dict(cmd, command=core + ' hook agy start', timeout=5)] for ev in ('SessionStart', 'PreInvocation')},
+        'copilot': {'version': 1, 'hooks': {
+            'SessionStart': [{'type': 'command', 'bash': core + ' hook copilot start', 'timeoutSec': 5}],
+            'SessionEnd': [{'type': 'command', 'bash': core + ' hook copilot end', 'timeoutSec': 5}]}},
+        'pi': 'const RXR_CORE = "%s";' % core,
+        'opencode2': 'const RXR_CORE = "%s";' % core,
+        'opencode1': TUI['plugin'] + [code + '/rxr-opencode.ts'],
+        'zshrc': '[[ -o interactive && -n ${REX_BLOCK-} && -r %s/rxr.zsh ]] && source %s/rxr.zsh  # rxr' % (code, code),
+    }
+
+
+class MakeInstallUnchanged(unittest.TestCase):
+    """make install writes exactly what it wrote before `rxr setup` existed, byte for byte:
+    the paths in ~/.local/share/rxr, the hook commands (Codex's /hooks approval is keyed on
+    them), the plugins and the ~/.zshrc line."""
+
+    def test_make_install_entries_are_unchanged(self):
+        sb = Sandbox(xdg=False)
+        try:
+            home_with_agents(sb)
+            rc, out, err = sb.install()
+            self.assertEqual(rc, 0, err)
+            code = sb.home + '/.local/share/rxr'
+            got, want = entries(sb), expected(code)
+            for k in ('pi', 'opencode2'):
+                self.assertIn(want.pop(k), got.pop(k), k)
+            self.assertEqual(got, want)
+            with open(os.path.join(code, 'rxr-opencode.ts'), encoding='utf-8') as f:
+                self.assertEqual(f.read(), entries(sb)['opencode2'], 'opencode 1.x loads the same plugin')
+            self.assertEqual(sorted(os.listdir(code)), ['rxr-core', 'rxr-opencode.ts', 'rxr.zsh'])
+        finally:
+            sb.cleanup()
+
+
+class Setup(unittest.TestCase):
+    """`rxr setup` of a Homebrew install, laid out the way the formula does it: install.py
+    build writes the code into a versioned keg (Cellar/rxr/<version>/libexec) reached
+    through opt/rxr, a symlink that brew moves on upgrade. Setup names opt/, never the keg,
+    copies nothing, and --remove takes back exactly what it added, leaving the code."""
+
+    def setUp(self):
+        self.sb = Sandbox(xdg=False)
+        home_with_agents(self.sb)
+        self.prefix = os.path.join(self.sb.root, 'brew')
+        self.opt = os.path.join(self.prefix, 'opt', 'rxr', 'libexec')
+        self.core = os.path.join(self.opt, 'rxr-core')
+        self.brew_install('0.1.0')
+        self.original = tree(self.sb.home)
+
+    def tearDown(self):
+        self.sb.cleanup()
+
+    def brew_install(self, version):
+        """brew install / upgrade: a new keg, opt/rxr pointed at it, the old keg deleted."""
+        keg = os.path.join(self.prefix, 'Cellar', 'rxr', version)
+        lib = os.path.join(keg, 'libexec')
+        os.makedirs(lib)
+        shutil.copy2(INSTALL, lib)
+        shutil.copytree(os.path.join(REPO, 'src'), os.path.join(lib, 'src'),
+                        ignore=shutil.ignore_patterns('__pycache__'))
+        rc, out, err = self.sb.run([sys.executable, '-IB', os.path.join(lib, 'install.py'), 'build',
+                                    lib, self.opt, '--python', sys.executable], block=None)
+        self.assertEqual((rc, out, err), (0, '', ''))
+        link = os.path.dirname(self.opt)
+        old = os.path.realpath(link) if os.path.islink(link) else None
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        os.symlink(keg, link + '.new')
+        os.replace(link + '.new', link)
+        if old:
+            shutil.rmtree(old)
+        self.keg = keg
+
+    def setup_(self, *args, rc=0):
+        got, out, err = self.sb.run([self.core, 'setup'] + list(args), block=None)
+        self.assertEqual(got, rc, err)
+        self.assertNotIn(CANARY, out + err, 'config content must never be printed')
+        return out + err
+
+    def test_build_renders_for_the_stable_name(self):
+        lib = os.path.join(self.keg, 'libexec')
+        with open(os.path.join(lib, 'rxr-core'), 'rb') as f:
+            self.assertEqual(f.readline(), ('#!%s -IB\n' % sys.executable).encode())
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(lib, 'rxr-core')).st_mode), 0o755)
+        with open(os.path.join(lib, 'rxr-opencode.ts'), encoding='utf-8') as f:
+            self.assertIn('const RXR_CORE = %s;' % json.dumps(self.core), f.read())
+        with open(os.path.join(lib, 'rxr.zsh'), 'rb') as f, open(os.path.join(REPO, 'src', 'rxr.zsh'), 'rb') as g:
+            self.assertEqual(f.read(), g.read())
+
+    def test_setup_names_the_stable_dir_and_copies_nothing(self):
+        out = self.setup_()
+        self.assertIn('run /hooks and approve', out)
+        got, want = entries(self.sb), expected(self.opt)
+        for k in ('pi', 'opencode2'):
+            self.assertIn(want.pop(k), got.pop(k), k)
+        self.assertEqual(got, want)
+        with open(os.path.join(self.opt, 'rxr-opencode.ts'), encoding='utf-8') as f:
+            self.assertEqual(f.read(), entries(self.sb)['opencode2'], 'opencode 1.x loads the same plugin')
+        for p, (data, _) in tree(self.sb.home).items():
+            self.assertNotIn(b'Cellar', data, p)
+        self.assertFalse(os.path.exists(self.sb.data), 'nothing copied to ~/.local/share/rxr')
+        self.assertTrue(entries(self.sb)['zshrc'].startswith('[[ -o interactive'))
+        with open(os.path.join(self.sb.home, '.zshrc')) as f:
+            self.assertTrue(f.read().startswith(ZSHRC), "the user's lines stay")
+
+    def test_setup_twice_changes_nothing(self):
+        self.setup_()
+        once = tree(self.sb.home)
+        out = self.setup_()
+        for word in ('added', 'updated', 'approve', 'backup'):
+            self.assertNotIn(word, out)
+        self.assertEqual(tree(self.sb.home), once)
+        out = self.setup_('--dry-run')
+        self.assertNotIn('would', out)
+        self.assertEqual(tree(self.sb.home), once)
+
+    def test_upgrade_keeps_every_entry_and_the_hooks_run(self):
+        self.setup_()
+        before = tree(self.sb.home)
+        self.brew_install('0.2.0')
+        self.assertFalse(os.path.exists(os.path.join(self.prefix, 'Cellar', 'rxr', '0.1.0')))
+        with open(os.path.join(self.sb.home, '.codex', 'hooks.json')) as f:
+            cmd = shlex.split(json.load(f)['hooks']['SessionStart'][-1]['hooks'][0]['command'])
+        rc, out, err = self.sb.run(cmd, stdin='{}')
+        self.assertEqual(rc, 0, err)
+        out = self.setup_()  # what the README says to run after brew upgrade
+        for word in ('added', 'updated', 'approve', 'backup'):
+            self.assertNotIn(word, out)
+        self.assertEqual(tree(self.sb.home), before, 'Codex keeps its /hooks approval')
+
+    def test_setup_remove_takes_back_exactly_its_entries(self):
+        self.setup_()
+        added = tree(self.sb.home)
+        out = self.setup_('--remove', '--dry-run')
+        self.assertIn('would remove', out)
+        self.assertEqual(tree(self.sb.home), added)
+        out = self.setup_('--remove')
+        self.assertIn('removed', out)
+        self.assertNotIn('libexec', out, 'the code is not ours to keep or remove')
+        self.assertEqual(sorted(os.listdir(os.path.join(self.sb.home, '.local'))), ['state'])
+        self.assertEqual(tree(self.sb.home, skip=('.local',)), self.original,
+                         'everything but the backups and records in ~/.local/state is as before')
+        self.assertFalse(os.path.exists(os.path.join(self.sb.state, 'install-manifest.json')))
+        self.assertEqual(sorted(os.listdir(self.opt)), ['install.py', 'rxr-core', 'rxr-opencode.ts', 'rxr.zsh', 'src'])
+        out = self.setup_('--remove')
+        self.assertNotIn('removed', out)
+        self.assertEqual(tree(self.sb.home, skip=('.local',)), self.original)
+
+    def test_setup_takes_over_a_make_install_in_place(self):
+        """Without make uninstall first: the entries move to the stable dir, each in its slot."""
+        self.sb.install()
+        codex = os.path.join(self.sb.home, '.codex', 'hooks.json')
+        with open(codex) as f:
+            groups = len(json.load(f)['hooks']['SessionStart'])
+        self.setup_()
+        with open(codex) as f:
+            self.assertEqual(len(json.load(f)['hooks']['SessionStart']), groups)
+        got = entries(self.sb)
+        self.assertEqual(got['codex'], expected(self.opt)['codex'])
+        self.assertEqual(got['zshrc'], expected(self.opt)['zshrc'])
+        with open(os.path.join(self.sb.home, '.zshrc')) as f:
+            self.assertEqual(f.read().count('# rxr'), 1)
+
+    def test_no_setup_in_a_make_install(self):
+        self.sb.install()
+        installed = tree(self.sb.home)
+        rc, out, err = self.sb.run([os.path.join(self.sb.data, 'rxr-core'), 'setup'], block=None)
+        self.assertEqual(rc, 2)
+        self.assertIn('make install', err)
+        self.assertIn('command rxr setup', err, 'a shell opened before brew install runs the old rxr')
+        self.assertEqual(tree(self.sb.home), installed)
+
+    def test_no_setup_from_the_keg(self):
+        """Hooks naming Cellar/rxr/<version> would stop working at the next brew upgrade."""
+        rc, out, err = self.sb.run([os.path.join(self.keg, 'libexec', 'rxr-core'), 'setup'], block=None)
+        self.assertEqual((rc, out), (2, ''))
+        self.assertIn('run `%s setup`' % self.core, err)
+        self.assertEqual(tree(self.sb.home), self.original)
+
+    def test_setup_usage(self):
+        rc, out, err = self.sb.run([self.core, 'setup', '--bogus'], block=None)
+        self.assertEqual((rc, out, err), (2, '', 'usage: rxr setup [--remove] [--dry-run]\n'))
+        self.assertEqual(tree(self.sb.home), self.original)
+
+    def test_help_names_the_stable_dir(self):
+        rc, out, err = self.sb.run([self.core, 'help'], block=None)
+        self.assertEqual(rc, 0, err)
+        self.assertIn('Scripts: %s/ ' % self.opt, err)
+        self.assertNotIn('Cellar', err)
+
+    def test_setup_needs_the_built_code(self):
+        rc, out, err = self.sb.run([sys.executable, '-IB', INSTALL, 'setup'], block=None)
+        self.assertEqual(rc, 1)
+        self.assertIn('is missing', err)
+        self.assertIn('make install', err)
+        self.assertEqual(tree(self.sb.home), self.original)
+
+    def test_bad_arguments(self):
+        for args in (['--remove'], ['uninstall', '--remove'], ['setup', '--python', sys.executable],
+                     ['setup', 'x'], ['build', 'rel', self.opt], ['build', self.opt], ['build', self.opt, self.opt, '--dry-run']):
+            rc, out, err = self.sb.install(*args)
+            self.assertEqual(rc, 2, args)
+            self.assertIn('usage', err)
+        self.assertEqual(tree(self.sb.home), self.original)
 
 
 if __name__ == '__main__':

@@ -7,6 +7,8 @@
   rxr-core ui [N|-a]                             backend of `rxr`, `rxr N`, `rxr -a`
   rxr-core resume <ID>                           backend of `rxr resume <ID>`
   rxr-core config [get K | set K V | unset K]    backend of `rxr config`
+  rxr-core setup [--remove] [--dry-run]          `rxr setup` of a Homebrew install: runs the
+                                                 install.py next to it (install.py setup)
   rxr-core gc                                    daily cleanup (started by rxr.zsh)
   rxr-core help | version
 
@@ -277,6 +279,18 @@ MSG = {
     'config.unset': ('rxr: %(key)s removed from %(file)s', 'rxr：已从 %(file)s 删掉 %(key)s'),
     'config.not_set': ('rxr: %(key)s is not set in %(file)s', 'rxr：%(file)s 里没有设置 %(key)s'),
     'config.failed': ('rxr: could not change %(file)s: %(why)s', 'rxr：改不了 %(file)s：%(why)s'),
+    'setup.none': ('rxr: `rxr setup` is for a Homebrew install, and %(code)s has no install.py.'
+                   ' To update an install from a clone, run make install there again. If you just'
+                   ' installed rxr with Homebrew, this shell still runs the old install: open a new'
+                   ' shell, or run `command rxr setup`',
+                   'rxr：`rxr setup` 只用于 Homebrew 安装，%(code)s 里没有 install.py。'
+                   '从源码装的，请回到仓库再运行一次 make install。刚用 Homebrew 装好的，'
+                   '这个 shell 还在用旧的安装：新开一个 shell，或者运行 `command rxr setup`'),
+    'setup.keg': ('rxr: run `%(opt)s setup` (or just `rxr setup`), not the copy in %(code)s:'
+                  ' the hooks must name the path that stays the same across `brew upgrade`',
+                  'rxr：请运行 `%(opt)s setup`（或者直接 `rxr setup`），不要用 %(code)s 里的这份：'
+                  'hook 里要写的是 `brew upgrade` 之后也不变的路径'),
+    'setup.usage': ('usage: rxr setup [--remove] [--dry-run]', '用法：rxr setup [--remove] [--dry-run]'),
 }
 
 HELP = ('''rxr — resume the agent sessions of Rex panes (Claude Code / agy / Codex / Copilot CLI / Pi / opencode)
@@ -290,6 +304,7 @@ HELP = ('''rxr — resume the agent sessions of Rex panes (Claude Code / agy / C
   rxr config        list the settings: value, and whether it comes from the config file or is the default
   rxr config get KEY | set KEY VALUE | unset KEY
                     read or change a setting; the only one so far: lang = auto (follow the locale) | en | zh
+  rxr setup         Homebrew install: add the agent hooks and the ~/.zshrc line (--remove: take them out again)
   rxr -h            show this help
 Lists read like a terminal: oldest on top, newest at the bottom; the newest (#1) sits right above the prompt.
 A session run several times in one pane takes one row; "×N" after it is the count.
@@ -315,6 +330,7 @@ Records: %(state)s   Scripts: %(code)s   Settings: %(config)s''',
   rxr config        列出设置：当前值，以及它来自配置文件还是默认值
   rxr config get 键 | set 键 值 | unset 键
                     读取或修改设置；目前只有一个：lang = auto（跟随系统语言）| en | zh
+  rxr setup         Homebrew 安装用：加上 agent 的 hook 和 ~/.zshrc 那一行（加 --remove 是撤掉它们）
   rxr -h            显示这段说明
 列表和终端一样旧的在上、新的在下，最新的一条（#1）紧挨着提示符。
 同一个会话在一个窗格里跑过多次只占一行，后面的「×N」是次数。
@@ -1640,7 +1656,7 @@ def claim(fields):
 
 
 def show_help():
-    code = os.path.dirname(os.path.realpath(__file__))
+    code = os.path.dirname(os.path.abspath(__file__))  # as started: Homebrew's opt/, not the keg
     err(HELP[1 if ZH else 0] % {'state': tilde(STATE) + '/', 'code': tilde(code) + '/', 'config': tilde(CONFIG)})
 
 
@@ -1736,6 +1752,29 @@ def why(e):
     return type(e).__name__
 
 
+# ---------------------------------------------------------------- setup
+
+def setup(args):
+    """`rxr setup`: the install.py next to this rxr-core, with this directory named as rxr-core
+    was started (symlinks not followed). Homebrew starts it as opt/rxr/libexec/rxr-core, a name
+    that stays the same across versions, so the hooks setup writes survive `brew upgrade`."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    script = os.path.join(here, 'install.py')
+    if not os.path.isfile(script):
+        err(t('setup.none', code=tilde(here) + '/'))
+        return 2
+    if not set(args) <= {'--remove', '--dry-run'}:
+        err(t('setup.usage'))
+        return 2
+    prefix, sep, keg = here.partition('/Cellar/')
+    if sep:  # <prefix>/Cellar/rxr/<version>/libexec: the hooks would die with this version
+        parts = keg.split('/')
+        opt = os.path.join(prefix, 'opt', parts[0], *parts[2:], 'rxr-core')
+        err(t('setup.keg', opt=tilde(opt), code=tilde(here) + '/'))
+        return 2
+    os.execv(sys.executable, [sys.executable, '-IB', script, 'setup'] + args)
+
+
 # ---------------------------------------------------------------- gc
 
 def gc():
@@ -1793,6 +1832,8 @@ def main(argv):
         return config(args)
     if cmd == 'gc':
         return gc()
+    if cmd == 'setup':
+        return setup(args)
     if cmd in ('version', '-V', '--version'):
         print('rxr ' + VERSION)
         return 0

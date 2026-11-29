@@ -8,6 +8,14 @@
                                      plugin of opencode (each agent only when it is installed)
   install.py uninstall [--dry-run]   remove exactly those again (records, backups and the
                                      settings in $XDG_CONFIG_HOME/rxr are kept)
+  install.py build DEST CODE [--python PATH]
+                                     for a package (Homebrew): write rxr-core, rxr.zsh and
+                                     rxr-opencode.ts into DEST as they will run from CODE, the
+                                     same directory under a name that stays across versions
+  install.py setup [--remove] [--dry-run]
+                                     `rxr setup` of such a package: the code is next to this
+                                     install.py, named as it was run; add (remove) the ~/.zshrc
+                                     line, hooks and plugins pointing there, copy nothing
 
 The installed rxr-core names its interpreter in its first line: PATH (as given, symlinks
 not followed), default the Python running install.py. Hooks run in a project's directory,
@@ -32,7 +40,8 @@ import sys
 import time
 
 HOME = os.path.expanduser('~')
-SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'src')
+HERE = os.path.dirname(os.path.abspath(__file__))  # symlinks not followed: Homebrew's opt/rxr/...
+SRC = os.path.join(HERE, 'src')
 FILES = (('rxr-core', 0o755), ('rxr.zsh', 0o644), ('rxr-opencode.ts', 0o644))
 CORE_PATH = b'"@RXR_CORE@"'  # in src/*.ts: becomes the installed rxr-core's path
 MARK = '  # rxr'
@@ -71,6 +80,13 @@ PLUGIN = os.path.join(DATA, 'rxr-opencode.ts')  # what opencode 1.x's tui.json l
 CONFIG = os.path.join(xdg('XDG_CONFIG_HOME', '.config'), 'rxr', 'config')  # the user's settings: never touched
 
 
+def use_code(d):
+    """Name d as the directory the code runs from, in place of DATA: what the ~/.zshrc line,
+    the hooks and the plugins point to (build and setup; make install keeps DATA)."""
+    global DATA, BIN, PLUGIN
+    DATA, BIN, PLUGIN = d, os.path.join(d, 'rxr-core'), os.path.join(d, 'rxr-opencode.ts')
+
+
 def load_core():
     """src/rxr-core as a module, or None: install.py picks its language the way rxr does."""
     try:
@@ -106,8 +122,13 @@ MSG = {
     'kept_config': ('settings kept: %s (your own file; uninstall never touches it)',
                     '设置保留在 %s（这是你自己的文件，卸载不会动它）'),
     'new_shell': ('Open a new shell in a Rex pane to start recording.', '在 Rex 窗格里新开一个 shell 就开始记录。'),
-    'usage': ('usage: install.py [--python PATH] [--dry-run] | install.py uninstall [--dry-run]',
-              '用法：install.py [--python 路径] [--dry-run] | install.py uninstall [--dry-run]'),
+    'usage': ('usage: install.py [--python PATH] [--dry-run] | install.py uninstall [--dry-run]'
+              ' | install.py build DEST CODE [--python PATH] | install.py setup [--remove] [--dry-run]',
+              '用法：install.py [--python 路径] [--dry-run] | install.py uninstall [--dry-run]'
+              ' | install.py build 目标目录 运行目录 [--python 路径] | install.py setup [--remove] [--dry-run]'),
+    'missing_code': ('install.py: %s is missing: setup points the hooks at the code a package installed'
+                     ' next to install.py (from a clone, run make install)',
+                     'install.py：缺少 %s：setup 让 hook 指向软件包装在 install.py 旁边的代码（从源码装请运行 make install）'),
     'bad_python': ('install.py: cannot use %s as the interpreter: not an executable Python, or its path has whitespace',
                    'install.py：不能用 %s 当解释器：不是可执行的 Python，或者路径里有空白字符'),
     'old_python_at': ('install.py: rxr needs Python 3.9 or newer, %s is %s',
@@ -797,7 +818,8 @@ def kept(ctx):
         print(t('kept_config', tilde(CONFIG)))
 
 
-def uninstall(ctx):
+def uninstall(ctx, keep_code=False):
+    """keep_code: setup --remove, the code is the package's to remove."""
     for _, path, apply in configs(ctx, True):
         ctx.guard(path, apply, True)
     ctx.guard(zshrc_path(), zshrc, False)
@@ -805,9 +827,11 @@ def uninstall(ctx):
         ctx.failed = True
         for p in ctx.bad:
             print('%-40s %s' % (tilde(p), t('manual')), file=sys.stderr)
-        print(t('kept_code', tilde(DATA) + '/'), file=sys.stderr)
+        if not keep_code:
+            print(t('kept_code', tilde(DATA) + '/'), file=sys.stderr)
     else:
-        uninstall_code(ctx)
+        if not keep_code:
+            uninstall_code(ctx)
         remove_dirs(ctx)
     if not ctx.failed:
         ctx.clear()  # a failed target keeps its entry for the next try
@@ -815,8 +839,9 @@ def uninstall(ctx):
     kept(ctx)
 
 
-def install(ctx):
-    if not install_code(ctx):
+def install(ctx, copy=True):
+    """copy=False: setup, the code is already where DATA says."""
+    if copy and not install_code(ctx):
         return False
     ctx.guard(zshrc_path(), zshrc, True)
     codex_changed = False
@@ -832,13 +857,43 @@ def install(ctx):
     return True
 
 
+def code_present():
+    """setup: the files build wrote are in DATA; else say which one is missing."""
+    for name, _ in FILES:
+        if not os.path.isfile(os.path.join(DATA, name)):
+            print(t('missing_code', tilde(os.path.join(DATA, name))), file=sys.stderr)
+            return False
+    return True
+
+
+def build(dest, code, python):
+    """Write the files rxr runs from into dest, as they will run from code: rxr-core names
+    python in its first line, rxr-opencode.ts names code/rxr-core."""
+    use_code(code)
+    for name, mode in FILES:
+        try:
+            data = rendered(name, python)
+            os.makedirs(dest, exist_ok=True)
+            atomic(os.path.join(dest, name), data, mode)
+        except (OSError, ValueError) as e:
+            print('%-40s %s' % (tilde(os.path.join(dest, name)), t('failed', why(e))), file=sys.stderr)
+            return 1
+    return 0
+
+
+# the words after each command: build DEST CODE
+WORDS = {'install': 0, 'uninstall': 0, 'build': 2, 'setup': 0}
+
+
 def parse(argv):
-    """(command, dry, --python value or None), or None for a bad command line."""
-    dry, python, rest = False, None, []
+    """(command, dry, --python value or None, words, --remove), or None for a bad command line."""
+    dry, remove, python, rest = False, False, None, []
     args = iter(argv)
     for a in args:
         if a == '--dry-run':
             dry = True
+        elif a == '--remove':
+            remove = True
         elif a == '--python':
             python = next(args, None)
             if python is None:
@@ -847,9 +902,14 @@ def parse(argv):
             python = a[len('--python='):]
         else:
             rest.append(a)
-    if rest not in ([], ['install'], ['uninstall']) or (rest == ['uninstall'] and python is not None):
+    cmd, words = (rest[0], rest[1:]) if rest else ('install', [])
+    if WORDS.get(cmd) != len(words) or (remove and cmd != 'setup'):
         return None
-    return (rest or ['install'])[0], dry, python
+    if python is not None and cmd not in ('install', 'build'):
+        return None
+    if cmd == 'build' and (dry or not all(w.startswith('/') for w in words)):
+        return None
+    return cmd, dry, python, words, remove
 
 
 def main(argv):
@@ -860,18 +920,24 @@ def main(argv):
     if not parsed:
         print(t('usage'), file=sys.stderr)
         return 2
-    cmd, dry, python = parsed
-    if cmd == 'install':
-        if not python_ok():
-            print(t('old_python', '%d.%d' % sys.version_info[:2]), file=sys.stderr)
-            return 1
+    cmd, dry, python, words, remove = parsed
+    if cmd in ('install', 'build', 'setup') and not python_ok():
+        print(t('old_python', '%d.%d' % sys.version_info[:2]), file=sys.stderr)
+        return 1
+    if cmd in ('install', 'build'):
         python = interpreter(python)
         if not python:
             return 1
+    if cmd == 'build':
+        return build(words[0], words[1], python)
+    if cmd == 'setup':
+        use_code(HERE)
+        if not code_present():
+            return 1
     ctx = Ctx(dry, python)
-    if cmd == 'uninstall':
-        uninstall(ctx)
-    elif not install(ctx):
+    if cmd == 'uninstall' or remove:
+        uninstall(ctx, keep_code=cmd == 'setup')
+    elif not install(ctx, copy=cmd == 'install'):
         return 1
     if dry:
         print(t('dry'))
