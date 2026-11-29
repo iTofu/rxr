@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ['3.9', '3.x']
+        exclude:
+          - os: ubuntu-latest  # setup-python has no 3.9 for Ubuntu 26.04
+            python: '3.9'
+        include:
+          - os: ubuntu-24.04
+            python: '3.9'
+          # the interpreter the Homebrew formula pins on macOS: setup-python's 3.9 is a 3.9.x
+          # build of its own, not the Command Line Tools' /usr/bin/python3
+          - os: macos-latest
+            python: system
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        if: matrix.python != 'system'
+        id: python
+        with:
+          python-version: ${{ matrix.python }}
+
+      # tests/test_plugins.py needs a node that runs TypeScript (22.18+ / 23.6+)
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+
+      # rxr.zsh strips U+2028 etc. only in a UTF-8 locale, and the tests ask for en_US.UTF-8
+      - name: Install zsh, tmux and lsof (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh tmux lsof
+          sudo locale-gen en_US.UTF-8
+
+      - name: Install tmux (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: brew install tmux
+
+      - name: Test
+        run: make test PYTHON='${{ steps.python.outputs.python-path || '/usr/bin/python3' }}'
