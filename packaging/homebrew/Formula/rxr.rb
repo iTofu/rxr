@@ -1,10 +1,11 @@
-# Draft of Formula/rxr.rb in the iTofu/homebrew-tap tap. Fill in sha256 once v0.1.0 is tagged:
-#   curl -fsSL https://github.com/iTofu/rxr/archive/refs/tags/v0.1.0.tar.gz | shasum -a 256
+# Copy of Formula/rxr.rb in the iTofu/homebrew-tap tap; keep the two the same. For a new tag,
+# update url and sha256:
+#   curl -fsSL https://github.com/iTofu/rxr/archive/refs/tags/vX.Y.Z.tar.gz | shasum -a 256
 class Rxr < Formula
   desc "Resume the agent sessions of Rex terminal panes after a Rex Server restart"
   homepage "https://github.com/iTofu/rxr"
   url "https://github.com/iTofu/rxr/archive/refs/tags/v0.1.0.tar.gz"
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  sha256 "4213fad093923268163d1d4a17249bcbc75a50befa96b11a40318a14b47404fa"
   license "MIT"
 
   # rxr needs Python 3.9+ and its standard library only. On macOS that is /usr/bin/python3,
