@@ -255,6 +255,10 @@ Preview it with `python3 install.py uninstall --dry-run`.
 - Your records and config backups stay in `~/.local/state/rxr/`, and uninstall prints where they are; delete that directory yourself if you want them gone.
 - Your settings file `~/.config/rxr/config` is never touched; uninstall says so.
 
+## Contributing
+
+Bug reports, fixes, and support for more agent CLIs are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

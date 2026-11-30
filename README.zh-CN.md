@@ -255,6 +255,10 @@ make uninstall        # 或者：python3 install.py uninstall
 - 记录和配置备份留在 `~/.local/state/rxr/`，卸载时会打印它们的位置；不想要就自己删掉这个目录。
 - 设置文件 `~/.config/rxr/config` 是你自己的，卸载不会动它，并会在输出里说明。
 
+## 参与贡献
+
+欢迎反馈 bug、提交修复，或为更多 agent CLI 添加支持，详见 [CONTRIBUTING.md](CONTRIBUTING.md)（英文）。
+
 ## 许可证
 
 MIT，见 [LICENSE](LICENSE)。
