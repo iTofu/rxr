@@ -440,5 +440,53 @@ class RexRestore(unittest.TestCase):
         self.check('codex', SID_C, [codex, 'resume', SID_C])
 
 
+# Rex 1.0+: a plain interactive login zsh whose ZDOTDIR's .zshenv sets rex_argv and schedules
+# a `sched +0` job. zsh runs precmd before scheduled events, so the first precmd comes before
+# the job; the job then calls preexec_functions, runs the command, unsets rex_argv and calls
+# precmd_functions with its exit status.
+REX10_ZSHENV = '''
+typeset -ga rex_argv=(%s)
+zmodload zsh/sched
+rex_job() {
+  local f c="${(j: :)rex_argv}" st
+  for f in $preexec_functions; do $f "$c" "$c" "$c"; done
+  "${rex_argv[@]}"
+  st=$?
+  unset rex_argv
+  for f in $precmd_functions; do (exit $st); $f; done
+}
+sched +0 rex_job
+'''
+READ_BUF = 'read -z buf; print -r -- "BUF=[$buf]"\nexit\n'
+
+
+class Rex10Restore(unittest.TestCase):
+    def setUp(self):
+        self.sb = Sandbox()
+        with open(os.path.join(self.sb.home, '.zshrc'), 'w') as f:
+            f.write('unset HISTFILE\nsource %s\n_rxr_gc_maybe() { }\n' % self.sb.zsh_src)
+        self.sb.fake('claude', '#!/bin/sh\nexit 0\n')
+        self.sb.transcript(SID_A)
+        self.sb.write_records([row('h%d.1' % DEAD, int(time.time()) - 60, kind='claude', sid=SID_A,
+                                   state='run', apid=DEAD, cmd='claude')])
+
+    def tearDown(self):
+        self.sb.cleanup()
+
+    def test_restored_agent_gets_no_prefill(self):
+        with open(os.path.join(self.sb.home, '.zshenv'), 'w') as f:
+            f.write(REX10_ZSHENV % ('claude --resume ' + SID_A))
+        rc, out, err = self.sb.run(['/bin/zsh', '-i'], stdin=READ_BUF, env={'ZDOTDIR': self.sb.home})
+        self.assertNotIn('Before Rex restarted', err)
+        self.assertIn('BUF=[]', out)
+        rows = [r for r in self.sb.read_rows() if r[12] == 'claude --resume ' + SID_A]
+        self.assertEqual([r[3:5] for r in rows], [['exit', '0']], 'the restored run is recorded and closed')
+
+    def test_no_restore_job_still_prefills(self):
+        rc, out, err = self.sb.run(['/bin/zsh', '-i'], stdin=READ_BUF, env={'ZDOTDIR': self.sb.home})
+        self.assertIn('Before Rex restarted', err)
+        self.assertIn('BUF=[rxr resume %s]' % SID_A, out)
+
+
 if __name__ == '__main__':
     unittest.main()

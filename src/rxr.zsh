@@ -189,7 +189,9 @@ _rxr_precmd() {
     fi
     _rxr_cur=
   fi
-  if (( _rxr_boot )); then
+  # Rex 1.0+ restores a command from a `sched +0` job that runs after this first precmd; the
+  # job's own precmd call afterwards (rex_argv unset by then) does the check, and sees $$
+  if (( _rxr_boot && ! ${#rex_argv} )); then
     _rxr_boot=0
     _rxr_boot_check
   fi
@@ -202,7 +204,7 @@ _rxr_boot_check() {
   emulate -L zsh
   _rxr_read && (( $#_rxr_lines )) || return
   local -a f=( "${(@ps:\t:)_rxr_lines[-1]}" )
-  if [[ $f[8] == $$ ]]; then                        # exec zsh (typed, or Rex's restore wrapper)
+  if [[ $f[8] == $$ ]]; then                        # exec zsh (typed), or a Rex restore
     # what this pid ran before the exec is over, and the pane is alive: not interrupted
     [[ $f[1] == <->.<-> && $f[4] == run ]] && _rxr_finish $f[1] -
     return
@@ -268,10 +270,14 @@ autoload -Uz add-zsh-hook
 add-zsh-hook preexec _rxr_preexec
 precmd_functions=(_rxr_precmd ${precmd_functions:#_rxr_precmd})   # first, to see the real $?
 
-# Rex's restore wrapper: zsh -ilc '<script>' rex-run <shell> <argv0> <command...>.
-# It runs the command in a subshell, then execs a login zsh with this same pid. It never
-# prompts, so record the command here, as preexec would: the agent hook then tags this
-# entry, and the exec'd shell's first prompt sees its own pid (see _rxr_boot_check).
+# How Rex restores a command. Either way the restored run is this pid's row by the time the
+# boot check runs, so it stays quiet (see _rxr_boot_check):
+# - Rex 1.0+: a login zsh whose .zshenv sets rex_argv and schedules a `sched +0` job; the job
+#   calls preexec_functions, runs the command, unsets rex_argv and calls precmd_functions.
+#   _rxr_precmd leaves the boot check for that call.
+# - Before 1.0: zsh -ilc '<script>' rex-run <shell> <argv0> <command...> runs the command in a
+#   subshell, then execs a login zsh with this same pid. It never prompts, so record the
+#   command here, as preexec would: the agent hook then tags this entry.
 if [[ -n ${ZSH_EXECUTION_STRING-} && ${ZSH_ARGZERO-} == rex-run ]] && (( $# >= 3 )); then
   () { local c="${(j: :)@}"; _rxr_preexec "$c" "$c" "$c"; } "${(@)argv[3,-1]}"
 fi

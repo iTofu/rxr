@@ -228,7 +228,7 @@ What an entry stores: start and last-update time, state, exit status, agent or `
 
 Rex restores an agent itself when the agent reports how to resume it, through a signed OSC 7577 escape sequence: Rex starts it again with that resume command. At the time of writing, Claude Code reports through the hooks `rex skill setup` installs, and Pi reports on its own from 1.7.0; Codex, Antigravity CLI, Copilot CLI and opencode don't report. rxr is meant as the fallback for the rest: agents that don't report (rxr resumes them by session ID), plain commands, and sessions the built-in restore did not bring back. Unlike Rex's restore, rxr never runs the command for you: it pre-fills it, and it keeps a history for each pane.
 
-The two don't get in each other's way. Rex restores a pane through a wrapper shell (`rex-run`). rxr recognizes it, records the restored command, and shows no banner in that pane. If you run `rxr resume` on a session Rex has already restored, rxr sees it running and refuses.
+The two don't get in each other's way. Rex restores a pane by running the resume command in the pane's new shell: Rex 1.0 and later from a job scheduled in that shell, earlier versions through a wrapper shell (`rex-run`). rxr recognizes both, records the restored command, and shows no banner in that pane. If you run `rxr resume` on a session Rex has already restored, rxr sees it running and refuses.
 
 ## Uninstall
 

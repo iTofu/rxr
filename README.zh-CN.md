@@ -228,7 +228,7 @@ rxr config unset lang      # 恢复默认
 
 Agent 用带签名的 OSC 7577 转义序列告诉 Rex 怎么接回自己时，Rex 会自己恢复它，用那条接回命令重新启动。目前 Claude Code 通过 `rex skill setup` 装的 hook 上报，Pi 从 1.7.0 起自己上报；Codex、Antigravity CLI、Copilot CLI、opencode 都不上报。rxr 负责兜底其余部分：不上报的 agent（rxr 按会话 ID 接回）、普通命令，以及自带恢复没接回来的会话。和 Rex 的恢复不同，rxr 从不替你执行命令，只把它预填到命令行，并且按窗格保留历史记录。
 
-两者互不干扰。Rex 通过一个包装 shell（`rex-run`）恢复窗格，rxr 认得它，会记下被恢复的命令，并且不在那个窗格显示提示。如果对 Rex 已经恢复的会话运行 `rxr resume`，rxr 会发现它在运行并拒绝。
+两者互不干扰。Rex 恢复窗格时，在窗格的新 shell 里运行恢复命令：Rex 1.0 及以后由这个 shell 里排定的任务运行，更早的版本通过一个包装 shell（`rex-run`）运行。rxr 两种都认得，会记下被恢复的命令，并且不在那个窗格显示提示。如果对 Rex 已经恢复的会话运行 `rxr resume`，rxr 会发现它在运行并拒绝。
 
 ## 卸载
 
