@@ -547,7 +547,8 @@ class Rex10Restore(unittest.TestCase):
         Rex's job fires later from the line editor and gives the restore up, and never calls
         precmd. The user's first command does the check, before its own row is written."""
         with open(os.path.join(self.sb.home, '.zshenv'), 'w') as f:
-            f.write(REX10_ZSHENV % ('claude --resume ' + SID_A))
+            # no /etc/zsh/zshrc: Debian's runs compinit, which asks a question on a terminal
+            f.write('unsetopt global_rcs\n' + REX10_ZSHENV % ('claude --resume ' + SID_A))
         with open(os.path.join(self.sb.home, '.zshrc'), 'a') as f:
             f.write("bad_hook() { : ${no_such_param?} }; precmd_functions+=(bad_hook)\n"
                     "PS1='READY> '\n"
