@@ -488,5 +488,52 @@ class Rex10Restore(unittest.TestCase):
         self.assertIn('BUF=[rxr resume %s]' % SID_A, out)
 
 
+# A .zshrc with `setopt nounset` before the line install.py adds: an unset parameter read at
+# source time aborts the rest of rxr.zsh, and the pane goes unrecorded.
+HOOKS = 'print -r -- "HOOKS=[${(j:,:)precmd_functions}|${(j:,:)preexec_functions}]"\n'
+
+
+class NoUnset(unittest.TestCase):
+    def test_boot_prefills(self):
+        for xdg in (True, False):  # without XDG_STATE_HOME, as on most Macs
+            with self.subTest(xdg=xdg):
+                sb = Sandbox(xdg=xdg)
+                self.addCleanup(sb.cleanup)
+                with open(os.path.join(sb.home, '.zshrc'), 'w') as f:
+                    f.write('unset HISTFILE\nsetopt nounset\nsource %s\n_rxr_gc_maybe() { }\n' % sb.zsh_src)
+                sb.transcript(SID_A)
+                sb.write_records([row('h%d.1' % DEAD, int(time.time()) - 60, kind='claude', sid=SID_A,
+                                      state='run', apid=DEAD, cmd='claude')])
+                rc, out, err = sb.run(['/bin/zsh', '-i'], stdin=HOOKS + READ_BUF, env={'ZDOTDIR': sb.home})
+                self.assertNotIn('parameter not set', err)
+                self.assertIn('HOOKS=[_rxr_precmd|_rxr_preexec]', out)
+                self.assertIn('Before Rex restarted', err)
+                self.assertIn('BUF=[rxr resume %s]' % SID_A, out)
+
+    def test_other_hooks_stay_and_rxr_precmd_comes_first(self):
+        sb = Sandbox()
+        self.addCleanup(sb.cleanup)
+        # sourced again, and again after the guard is gone: still one of each
+        script = ('setopt nounset; precmd_functions=(mine); preexec_functions=(mine2)\n'
+                  'source "$RXR_ZSH"; source "$RXR_ZSH"; unset _rxr_file; source "$RXR_ZSH"\n' + HOOKS)
+        rc, out, err = sb.run(['/bin/zsh', '-fic', script], env={'RXR_ZSH': sb.zsh_src})
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, 'HOOKS=[_rxr_precmd,mine|mine2,_rxr_preexec]\n', err)
+
+    def test_without_langinfo(self):
+        """zsh/langinfo, loaded with 2>/dev/null, is optional: without it there is no
+        $langinfo, and only the ASCII control characters are taken out."""
+        sb = Sandbox()
+        self.addCleanup(sb.cleanup)
+        script = ('zmodload -F zsh/datetime p:EPOCHSECONDS p:EPOCHREALTIME b:strftime\n'
+                  'zmodload -F zsh/files b:zf_mv b:zf_chmod b:zf_mkdir\n'
+                  'zmodload -F zsh/system b:sysopen b:zsystem\n'
+                  'module_path=(); setopt nounset; source "$RXR_ZSH"\n'
+                  'print -r -- "langinfo=${+langinfo} ctl=${#_rxr_ctl}"\n' + HOOKS)
+        rc, out, err = sb.run(['/bin/zsh', '-fic', script], env={'RXR_ZSH': sb.zsh_src})
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, 'langinfo=0 ctl=4\nHOOKS=[_rxr_precmd|_rxr_preexec]\n', err)
+
+
 if __name__ == '__main__':
     unittest.main()

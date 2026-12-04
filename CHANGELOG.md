@@ -6,6 +6,9 @@
   `rxr resume` prefill for that same session appeared once the restored agent exited. Rex 1.0
   runs the restored command from a job scheduled after the shell's first prompt hook, which rxr
   took for a pane whose agent had been interrupted. rxr now waits for that job before checking.
+- Fixed: with `setopt nounset` in `~/.zshrc` before rxr's line, loading rxr stopped at
+  "parameter not set" (`XDG_STATE_HOME` when it is not set, or `precmd_functions` when no other
+  prompt hook was there yet), so the pane recorded nothing and no banner appeared after a restart.
 
 ## 0.1.0 - 2026-11-30
 

@@ -19,7 +19,7 @@ zmodload -F zsh/system b:zsystem 2>/dev/null     # the pane's lock; without it, 
 zmodload -F zsh/langinfo p:langinfo 2>/dev/null
 
 # $XDG_STATE_HOME/rxr; a relative XDG_STATE_HOME is ignored, as the spec says
-typeset -g _rxr_dir=${${XDG_STATE_HOME:#[^/]*}:-$HOME/.local/state}/rxr
+typeset -g _rxr_dir=${${${XDG_STATE_HOME-}:#[^/]*}:-$HOME/.local/state}/rxr
 typeset -g _rxr_file=$_rxr_dir/${REX_BLOCK#block:}
 typeset -g _rxr_lockf=$_rxr_dir/.lock-${REX_BLOCK#block:}   # shared with rxr-core: locked()
 typeset -g _rxr_lockfd=
@@ -37,7 +37,7 @@ typeset -gi _rxr_tstp=$(( 127 + ${signals[(Ie)TSTP]} ))
 # control characters become spaces, as clean() in rxr-core does; a bracket range, so
 # use it as [${~_rxr_ctl}].  \u2028 etc. exist only in a UTF-8 locale.
 typeset -g _rxr_ctl=$'\x01-\x1f\x7f'
-[[ ${langinfo[CODESET]-} == UTF-8 ]] && _rxr_ctl+=$'\u0085\u2028\u2029'
+(( ${+langinfo} )) && [[ $langinfo[CODESET] == UTF-8 ]] && _rxr_ctl+=$'\u0085\u2028\u2029'
 
 _rxr_mkdir() {
   [[ -d $_rxr_dir ]] || zf_mkdir -p -m 700 $_rxr_dir 2>/dev/null
@@ -268,6 +268,7 @@ _rxr_resume() {
 
 autoload -Uz add-zsh-hook
 add-zsh-hook preexec _rxr_preexec
+typeset -ga precmd_functions          # read below: unset, an error under nounset
 precmd_functions=(_rxr_precmd ${precmd_functions:#_rxr_precmd})   # first, to see the real $?
 
 # How Rex restores a command. Either way the restored run is this pid's row by the time the
