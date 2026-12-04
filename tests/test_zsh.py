@@ -444,28 +444,46 @@ class RexRestore(unittest.TestCase):
 
 # Rex 1.0+: a plain interactive login zsh whose ZDOTDIR's .zshenv sets rex_argv and schedules
 # a `sched +0` job. zsh runs precmd before scheduled events, so the first precmd comes before
-# the job; the job then calls preexec_functions, runs the command, unsets rex_argv and calls
-# precmd_functions with its exit status.
-REX10_ZSHENV = '''
+# the job; the job then schedules a fallback a second later, calls preexec_functions, runs the
+# command, and finishes: drops the fallback, unsets rex_argv and calls precmd_functions with
+# the command's exit status. A command killed by SIGINT (Ctrl-C) makes zsh abandon the rest of
+# the job, and no precmd follows at that prompt; the fallback then finishes instead, at a later
+# prompt or from the line editor, whichever comes first.
+def rex10_zshenv(argv, fallback=1):
+    return '''
 typeset -ga rex_argv=(%s)
 zmodload zsh/sched
 rex_job() {
-  local f c="${(j: :)rex_argv}" st
   # fired from the line editor instead (a precmd hook failed, and zsh skips scheduled events
   # at a prompt then): Rex gives the restore up, with no preexec, command or precmd
   if builtin zle 2>/dev/null; then
-    print -r -- zle >> $HOME/rex-job   # for the test: which way the job went
-    unset rex_argv
+    rex_in_zle=1
+    rex_finish 0 zle
     return
   fi
+  sched +%d rex_fallback
+  local f c="${(j: :)rex_argv}"
   for f in $preexec_functions; do $f "$c" "$c" "$c"; done
   "${rex_argv[@]}"
-  st=$?
-  unset rex_argv
-  for f in $precmd_functions; do (exit $st); $f; done
+  rex_finish $? job
+}
+rex_fallback() { rex_finish $? fallback }
+rex_finish() {
+  local f i=0 hooks=$(( ! ${+rex_in_zle} ))
+  print -r -- $2 >> $HOME/rex-job   # for the test: which way the job went
+  for f in $zsh_scheduled_events; do
+    (( ++i ))
+    [[ $f == *:rex_fallback ]] && { sched -$i; break; }
+  done
+  unset rex_argv rex_in_zle
+  if (( hooks )); then
+    for f in $precmd_functions; do () { return $1 } $1; $f; done
+    builtin zle && builtin zle .reset-prompt
+  fi
+  return $1
 }
 sched +0 rex_job
-'''
+''' % (argv, fallback)
 READ_BUF = 'read -z buf; print -r -- "BUF=[$buf]"\nexit\n'
 
 
@@ -495,9 +513,9 @@ class Term:
         self.out += data
         return data
 
-    def expect(self, text, count=1, timeout=15):
+    def expect(self, text, count=1, timeout=15, since=0):
         deadline = time.monotonic() + timeout
-        while self.out.count(text.encode()) < count:
+        while self.out[since:].count(text.encode()) < count:
             left = deadline - time.monotonic()
             if left <= 0 or self.read(left) == b'':
                 raise AssertionError('no %r (x%d) in %r' % (text, count, self.out))
@@ -505,11 +523,20 @@ class Term:
     def type(self, keys):
         os.write(self.fd, keys.encode())
 
+    def wait(self, seconds):
+        """Keep reading for this long."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline and self.read(deadline - time.monotonic()) != b'':
+            pass
+
     def close(self):
+        if self.fd is None:
+            return
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline and self.read(deadline - time.monotonic()):
             pass
         os.close(self.fd)
+        self.fd = None
         if os.waitpid(self.pid, os.WNOHANG) == (0, 0):
             os.kill(self.pid, signal.SIGKILL)
             os.waitpid(self.pid, 0)
@@ -518,6 +545,7 @@ class Term:
 class Rex10Restore(unittest.TestCase):
     def setUp(self):
         self.sb = Sandbox()
+        self.addCleanup(self.sb.cleanup)   # after the shell on a terminal is closed
         with open(os.path.join(self.sb.home, '.zshrc'), 'w') as f:
             f.write('unset HISTFILE\nsource %s\n_rxr_gc_maybe() { }\n' % self.sb.zsh_src)
         self.sb.fake('claude', '#!/bin/sh\nexit 0\n')
@@ -525,12 +553,9 @@ class Rex10Restore(unittest.TestCase):
         self.sb.write_records([row('h%d.1' % DEAD, int(time.time()) - 60, kind='claude', sid=SID_A,
                                    state='run', apid=DEAD, cmd='claude')])
 
-    def tearDown(self):
-        self.sb.cleanup()
-
     def test_restored_agent_gets_no_prefill(self):
         with open(os.path.join(self.sb.home, '.zshenv'), 'w') as f:
-            f.write(REX10_ZSHENV % ('claude --resume ' + SID_A))
+            f.write(rex10_zshenv('claude --resume ' + SID_A))
         rc, out, err = self.sb.run(['/bin/zsh', '-i'], stdin=READ_BUF, env={'ZDOTDIR': self.sb.home})
         self.assertNotIn('Before Rex restarted', err)
         self.assertIn('BUF=[]', out)
@@ -542,43 +567,94 @@ class Rex10Restore(unittest.TestCase):
         self.assertEqual(err.count('Before Rex restarted'), 1, err)
         self.assertIn('BUF=[rxr resume %s]' % SID_A, out)
 
+    def write_zshenv(self, fallback=1):
+        with open(os.path.join(self.sb.home, '.zshenv'), 'w') as f:
+            # no /etc/zsh/zshrc: Debian's runs compinit, which asks a question on a terminal
+            f.write('unsetopt global_rcs\n' + rex10_zshenv('claude --resume ' + SID_A, fallback))
+
+    def term(self, zshrc=''):
+        """The shell on a terminal; ^G there writes what is in the line to ~/buf."""
+        with open(os.path.join(self.sb.home, '.zshrc'), 'a') as f:
+            f.write(zshrc + "PS1='READY> '\n"
+                    "_t_buf() { print -r -- \"$BUFFER\" >> $HOME/buf }; zle -N _t_buf; bindkey '^G' _t_buf\n")
+        self.t = Term(self.sb, {'ZDOTDIR': self.sb.home})
+        self.addCleanup(self.t.close)
+        return self.t
+
+    def wait_for(self, name):
+        path = os.path.join(self.sb.home, name)
+        deadline = time.monotonic() + 15
+        while not os.path.exists(path) and time.monotonic() < deadline:
+            self.t.read(0.1)
+        with open(path) as f:
+            return f.read()
+
+    def line_at_next_prompt(self, cmd, out):
+        """Run cmd; at the prompt after it, what is in the line (a prefill comes there)."""
+        t = self.t
+        t.type(cmd + '\r')
+        t.expect(out)
+        t.expect('READY> ', since=t.out.index(out.encode()))
+        t.type('\x07')  # ^G
+        return self.wait_for('buf')
+
+    def exit(self):
+        """Leave the shell; everything it wrote, without colours."""
+        self.t.type('\x15exit\r')
+        self.t.close()
+        return ANSI.sub('', self.t.out.decode(errors='replace'))
+
     def test_restore_dropped_in_the_line_editor_still_prefills(self):
         """A precmd hook of the user's fails at the first prompt: zsh skips scheduled events,
         Rex's job fires later from the line editor and gives the restore up, and never calls
         precmd. The user's first command does the check, before its own row is written."""
-        with open(os.path.join(self.sb.home, '.zshenv'), 'w') as f:
-            # no /etc/zsh/zshrc: Debian's runs compinit, which asks a question on a terminal
-            f.write('unsetopt global_rcs\n' + REX10_ZSHENV % ('claude --resume ' + SID_A))
-        with open(os.path.join(self.sb.home, '.zshrc'), 'a') as f:
-            f.write("bad_hook() { : ${no_such_param?} }; precmd_functions+=(bad_hook)\n"
-                    "PS1='READY> '\n"
-                    "_t_buf() { print -r -- \"$BUFFER\" >> $HOME/buf }; zle -N _t_buf; bindkey '^G' _t_buf\n")
-        job, buf = os.path.join(self.sb.home, 'rex-job'), os.path.join(self.sb.home, 'buf')
-
-        def wait_for(path):
-            deadline = time.monotonic() + 15
-            while not os.path.exists(path) and time.monotonic() < deadline:
-                t.read(0.1)
-            with open(path) as f:
-                return f.read()
-
-        t = Term(self.sb, {'ZDOTDIR': self.sb.home})
-        try:
-            t.expect('READY> ')
-            self.assertEqual(wait_for(job), 'zle\n', 'the job went the line editor\'s way')
-            t.type('print -r -- ONE$((1))\r')
-            t.expect('ONE1')
-            t.expect('READY> ', 2)
-            t.type('\x07')  # ^G: what is in the line at this prompt
-            self.assertEqual(wait_for(buf), 'rxr resume %s\n' % SID_A, t.out)
-            t.type('\x15exit\r')
-        finally:
-            t.close()
-        out = ANSI.sub('', t.out.decode(errors='replace'))
+        self.write_zshenv()
+        t = self.term("bad_hook() { : ${no_such_param?} }; precmd_functions+=(bad_hook)\n")
+        t.expect('READY> ')
+        self.assertEqual(self.wait_for('rex-job'), 'zle\n', 'the job went the line editor\'s way')
+        self.assertEqual(self.line_at_next_prompt('print -r -- ONE$((1))', 'ONE1'),
+                         'rxr resume %s\n' % SID_A, t.out)
+        out = self.exit()
         self.assertEqual(out.count('Before Rex restarted'), 1, out)
         rows = self.sb.read_rows()
         self.assertEqual([r[12] for r in rows], ['claude', 'print -r -- ONE$((1))', 'exit'],
                          'nothing restored: the first command typed is the first row of this shell')
+
+    # Rex restores the agent and the user stops it with Ctrl-C: the agent dies of SIGINT, zsh
+    # abandons the rest of Rex's job, and Rex's fallback finishes it, before the user's first
+    # command or after it. Either way the pane stays quiet: no banner, nothing prefilled.
+    def ctrl_c(self, fallback, wait):
+        self.sb.fake('claude', '#!/bin/sh\necho AGENT-UP\nexec sleep 30\n')
+        self.write_zshenv(fallback)
+        t = self.term()
+        t.expect('AGENT-UP')
+        t.wait(wait)
+        t.type('\x03')  # SIGINT to the terminal's foreground job: the agent
+        return t
+
+    def assert_quiet(self):
+        out = self.exit()
+        self.assertNotIn('Before Rex restarted', out)
+        self.assertEqual([r[12] for r in self.sb.read_rows()][:2], ['claude', 'claude --resume ' + SID_A],
+                         'the restored run is recorded')
+
+    def test_ctrl_c_on_a_restored_agent_then_the_fallback(self):
+        t = self.ctrl_c(fallback=1, wait=2.5)   # the fallback is due by the time Ctrl-C is in
+        self.assertEqual(self.wait_for('rex-job'), 'fallback\n', 'the fallback finished the job')
+        self.assertEqual(self.line_at_next_prompt('print -r -- ONE$((1))', 'ONE1'), '\n', t.out)
+        self.assert_quiet()
+        self.assertEqual(self.sb.read_rows()[1][3:5], ['exit', '130'], 'and closed with its status')
+
+    def test_ctrl_c_on_a_restored_agent_then_a_command_before_the_fallback(self):
+        t = self.ctrl_c(fallback=5, wait=0)
+        t.expect('READY> ')
+        t.type('print -r -- ONE$((1))\r')
+        t.expect('ONE1')
+        self.assertFalse(os.path.exists(os.path.join(self.sb.home, 'rex-job')),
+                         'the command ran before the fallback')
+        self.assertEqual(self.wait_for('rex-job'), 'fallback\n', 'the fallback finished the job')
+        self.assertEqual(self.line_at_next_prompt('print -r -- TWO$((2))', 'TWO2'), '\n', t.out)
+        self.assert_quiet()
 
 
 # A .zshrc with `setopt nounset` before the line install.py adds: an unset parameter read at
