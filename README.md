@@ -55,6 +55,8 @@ $ rxr
 $ rxr resume 3f2a9c1e-…  # claude --resume 3f2a9c1e-…
 ```
 
+Sessions you quit on purpose stay in the list too, not just ones a restart cut off. To get the last one back later in the same pane, type `rxr`, even if you've run other commands since. It prefills the resume command for the newest agent session, so you don't have to look up the session ID; press Enter to resume.
+
 ## What rxr records
 
 | What ran in the pane | Recorded as | After a server restart |
