@@ -1,5 +1,7 @@
 """rxr.zsh without a terminal: preexec / finish write the record the way rxr-core reads it."""
 import os
+import pty
+import select
 import signal
 import stat
 import subprocess
@@ -7,7 +9,7 @@ import sys
 import time
 import unittest
 
-from helpers import BLOCK_A, DEAD, SID_A, SID_C, Sandbox, load_core, row, stand_in
+from helpers import ANSI, BLOCK_A, DEAD, SID_A, SID_C, Sandbox, load_core, row, stand_in
 
 OC = 'ses_0123456789abABCDEFGHIJKLMN'  # an opencode session id
 
@@ -449,6 +451,13 @@ typeset -ga rex_argv=(%s)
 zmodload zsh/sched
 rex_job() {
   local f c="${(j: :)rex_argv}" st
+  # fired from the line editor instead (a precmd hook failed, and zsh skips scheduled events
+  # at a prompt then): Rex gives the restore up, with no preexec, command or precmd
+  if builtin zle 2>/dev/null; then
+    print -r -- zle >> $HOME/rex-job   # for the test: which way the job went
+    unset rex_argv
+    return
+  fi
   for f in $preexec_functions; do $f "$c" "$c" "$c"; done
   "${rex_argv[@]}"
   st=$?
@@ -458,6 +467,52 @@ rex_job() {
 sched +0 rex_job
 '''
 READ_BUF = 'read -z buf; print -r -- "BUF=[$buf]"\nexit\n'
+
+
+class Term:
+    """An interactive zsh on a terminal of its own, so that its line editor runs: what is
+    typed goes in as keys, and everything the shell writes comes back on one stream."""
+
+    def __init__(self, sb, env):
+        e = dict(sb.env, REX_BLOCK=BLOCK_A, **env)
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:  # the child: a session of its own, with the terminal as its own
+            try:
+                os.chdir(sb.home)
+                os.execve('/bin/zsh', ['zsh', '-i'], e)
+            finally:
+                os._exit(127)
+        self.out = b''
+
+    def read(self, timeout):
+        r, _, _ = select.select([self.fd], [], [], timeout)
+        if not r:
+            return None
+        try:
+            data = os.read(self.fd, 4096)
+        except OSError:  # Linux: EIO once the shell is gone
+            data = b''
+        self.out += data
+        return data
+
+    def expect(self, text, count=1, timeout=15):
+        deadline = time.monotonic() + timeout
+        while self.out.count(text.encode()) < count:
+            left = deadline - time.monotonic()
+            if left <= 0 or self.read(left) == b'':
+                raise AssertionError('no %r (x%d) in %r' % (text, count, self.out))
+
+    def type(self, keys):
+        os.write(self.fd, keys.encode())
+
+    def close(self):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and self.read(deadline - time.monotonic()):
+            pass
+        os.close(self.fd)
+        if os.waitpid(self.pid, os.WNOHANG) == (0, 0):
+            os.kill(self.pid, signal.SIGKILL)
+            os.waitpid(self.pid, 0)
 
 
 class Rex10Restore(unittest.TestCase):
@@ -484,8 +539,45 @@ class Rex10Restore(unittest.TestCase):
 
     def test_no_restore_job_still_prefills(self):
         rc, out, err = self.sb.run(['/bin/zsh', '-i'], stdin=READ_BUF, env={'ZDOTDIR': self.sb.home})
-        self.assertIn('Before Rex restarted', err)
+        self.assertEqual(err.count('Before Rex restarted'), 1, err)
         self.assertIn('BUF=[rxr resume %s]' % SID_A, out)
+
+    def test_restore_dropped_in_the_line_editor_still_prefills(self):
+        """A precmd hook of the user's fails at the first prompt: zsh skips scheduled events,
+        Rex's job fires later from the line editor and gives the restore up, and never calls
+        precmd. The user's first command does the check, before its own row is written."""
+        with open(os.path.join(self.sb.home, '.zshenv'), 'w') as f:
+            f.write(REX10_ZSHENV % ('claude --resume ' + SID_A))
+        with open(os.path.join(self.sb.home, '.zshrc'), 'a') as f:
+            f.write("bad_hook() { : ${no_such_param?} }; precmd_functions+=(bad_hook)\n"
+                    "PS1='READY> '\n"
+                    "_t_buf() { print -r -- \"$BUFFER\" >> $HOME/buf }; zle -N _t_buf; bindkey '^G' _t_buf\n")
+        job, buf = os.path.join(self.sb.home, 'rex-job'), os.path.join(self.sb.home, 'buf')
+
+        def wait_for(path):
+            deadline = time.monotonic() + 15
+            while not os.path.exists(path) and time.monotonic() < deadline:
+                t.read(0.1)
+            with open(path) as f:
+                return f.read()
+
+        t = Term(self.sb, {'ZDOTDIR': self.sb.home})
+        try:
+            t.expect('READY> ')
+            self.assertEqual(wait_for(job), 'zle\n', 'the job went the line editor\'s way')
+            t.type('print -r -- ONE$((1))\r')
+            t.expect('ONE1')
+            t.expect('READY> ', 2)
+            t.type('\x07')  # ^G: what is in the line at this prompt
+            self.assertEqual(wait_for(buf), 'rxr resume %s\n' % SID_A, t.out)
+            t.type('\x15exit\r')
+        finally:
+            t.close()
+        out = ANSI.sub('', t.out.decode(errors='replace'))
+        self.assertEqual(out.count('Before Rex restarted'), 1, out)
+        rows = self.sb.read_rows()
+        self.assertEqual([r[12] for r in rows], ['claude', 'print -r -- ONE$((1))', 'exit'],
+                         'nothing restored: the first command typed is the first row of this shell')
 
 
 # A .zshrc with `setopt nounset` before the line install.py adds: an unset parameter read at

@@ -94,6 +94,7 @@ _rxr_write() {
 
 _rxr_preexec() {
   emulate -L zsh -o extendedglob
+  _rxr_boot_once                                    # before this command's row is written
   local typed=$1 w first
   [[ $typed == ' '* ]] && { _rxr_cur=; return; }    # HIST_IGNORE_SPACE: not recorded either
   [[ -n ${HISTORY_IGNORE-} && $typed == ${~HISTORY_IGNORE} ]] && { _rxr_cur=; return; }
@@ -189,13 +190,18 @@ _rxr_precmd() {
     fi
     _rxr_cur=
   fi
-  # Rex 1.0+ restores a command from a `sched +0` job that runs after this first precmd; the
-  # job's own precmd call afterwards (rex_argv unset by then) does the check, and sees $$
-  if (( _rxr_boot && ! ${#rex_argv} )); then
-    _rxr_boot=0
-    _rxr_boot_check
-  fi
+  _rxr_boot_once
   _rxr_gc_maybe
+}
+
+# The boot check, once: at the first prompt, unless Rex 1.0+ is still to run its restore job
+# (rex_argv set). Then whichever comes first does it: the job's own precmd call, or, when the
+# job gave the restore up (see below), preexec of the first command typed.
+_rxr_boot_once() {
+  emulate -L zsh
+  (( _rxr_boot && ! ${#rex_argv} )) || return 0
+  _rxr_boot=0
+  _rxr_boot_check
 }
 
 # A new shell in a pane whose last recorded command belongs to a shell that is
@@ -275,10 +281,14 @@ precmd_functions=(_rxr_precmd ${precmd_functions:#_rxr_precmd})   # first, to se
 # boot check runs, so it stays quiet (see _rxr_boot_check):
 # - Rex 1.0+: a login zsh whose .zshenv sets rex_argv and schedules a `sched +0` job; the job
 #   calls preexec_functions, runs the command, unsets rex_argv and calls precmd_functions.
-#   _rxr_precmd leaves the boot check for that call.
+#   _rxr_precmd leaves the boot check for that call. When a precmd hook fails at the first
+#   prompt, zsh skips scheduled events there; the job then fires from the line editor, unsets
+#   rex_argv without running anything or calling a hook, and the first command typed does
+#   the check: nothing was restored, so the banner and the prefill are due.
 # - Before 1.0: zsh -ilc '<script>' rex-run <shell> <argv0> <command...> runs the command in a
 #   subshell, then execs a login zsh with this same pid. It never prompts, so record the
 #   command here, as preexec would: the agent hook then tags this entry.
 if [[ -n ${ZSH_EXECUTION_STRING-} && ${ZSH_ARGZERO-} == rex-run ]] && (( $# >= 3 )); then
+  _rxr_boot=0                         # the shell it execs does the check
   () { local c="${(j: :)@}"; _rxr_preexec "$c" "$c" "$c"; } "${(@)argv[3,-1]}"
 fi
