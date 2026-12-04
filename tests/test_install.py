@@ -515,7 +515,7 @@ class Install(unittest.TestCase):
         self.assertEqual([ln.split()[0] for ln in out.splitlines() if 'updated' in ln], ['~/.local/share/rxr/rxr-core'])
         self.assertEqual(self.snapshot(), installed, 'hook commands and ~/.zshrc do not change')
         rc, out, err = self.sb.run([os.path.join(self.sb.data, 'rxr-core'), 'version'])
-        self.assertEqual((rc, out), (0, 'rxr 0.1.0\n'), err)
+        self.assertEqual((rc, out), (0, 'rxr 0.1.1\n'), err)
 
     def test_python_default_is_the_running_interpreter(self):
         rc, out, err = self.sb.run([sys.executable, '-IB', os.path.join(REPO, 'install.py')], block=None)
@@ -533,7 +533,7 @@ class Install(unittest.TestCase):
                                     '--python', sys.executable], block=None)
         self.assertEqual(rc, 0, err)
         rc, out, err = self.sb.run([os.path.join(self.sb.data, 'rxr-core'), 'version'])
-        self.assertEqual((rc, out), (0, 'rxr 0.1.0\n'), err)
+        self.assertEqual((rc, out), (0, 'rxr 0.1.1\n'), err)
         rc, out, err = self.sb.run([os.path.join(self.sb.data, 'rxr-core'), 'hook', 'agy', 'start'], stdin='{}')
         self.assertEqual((rc, out), (0, '{}\n'), err)
 

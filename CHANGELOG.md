@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 - 2026-12-04
 
 - Fixed: after Rex 1.0 or later restored an agent session in a pane, rxr's banner and
   `rxr resume` prefill for that same session appeared once the restored agent exited. Rex 1.0
