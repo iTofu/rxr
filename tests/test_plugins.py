@@ -107,6 +107,12 @@ sleep 0.3
 printf 'done %s\\n' "$3" >> "$RXR_TEST_LOG"
 '''
 
+TIMEOUT_CORE = '''#!/bin/sh
+cat >/dev/null
+if [ "$3" = start ]; then sleep 0.4; fi
+printf '%s\\n' "$3" >> "$RXR_TEST_LOG"
+'''
+
 # Pi's and opencode's APIs of another shape: nothing may throw, nothing is reported
 PI_ODD = '''
 const mod = await import(process.argv[2]);
@@ -307,6 +313,23 @@ class Plugins(unittest.TestCase):
         self.run_with('rxr-opencode.ts', OPENCODE_ORDER, core=self.sb.fake('slow-core', SLOW_CORE))
         self.assertEqual([x.split(' ', 2)[:2] for x in self.lines()],
                          [['begin', 'start'], ['done', 'start'], ['begin', 'end'], ['done', 'end']])
+
+    def test_timed_out_start_cannot_write_after_end(self):
+        timeout_first = '''
+const schedule = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms, ...args) => {
+  if (ms !== 3000) return schedule(fn, ms, ...args);
+  globalThis.setTimeout = schedule;
+  return schedule(fn, 0, ...args);
+};
+'''
+        core = self.sb.fake('timeout-core', TIMEOUT_CORE)
+        for src, harness, expected in [('rxr-pi.ts', PI_ORDER, ['start', 'end']),
+                                       ('rxr-opencode.ts', OPENCODE_ORDER, ['end'])]:
+            with self.subTest(src):
+                self.log = os.path.join(self.sb.root, src + '.log')
+                self.run_with(src, timeout_first + harness, core=core)
+                self.assertEqual(self.lines(), expected)
 
     def test_opencode_v2_setup_does_not_await_report_and_cleanup_waits(self):
         self.run_with('rxr-opencode.ts', OPENCODE_V2_ORDER, core=self.sb.fake('slow-core', SLOW_CORE))

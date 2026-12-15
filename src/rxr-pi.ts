@@ -19,7 +19,8 @@ function report(event: string, sid: string, cwd: string): Promise<void> {
     };
     try {
       const child = spawn(RXR_CORE, ["hook", "pi", event], { stdio: ["pipe", "ignore", "ignore"] });
-      timer = setTimeout(finish, 3000);
+      // Only exit releases the queue. A timed-out report must not write after its successor.
+      timer = setTimeout(() => child.kill("SIGKILL"), 3000);
       timer.unref?.();
       child.on("error", finish);
       child.on("exit", finish);
