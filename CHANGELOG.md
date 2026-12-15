@@ -1,16 +1,37 @@
 # Changelog
 
-## Unreleased
+## 0.1.2 - 2026-12-16
 
-- When only Codex's shared app-server holds a session open, `rxr resume` skips the
-  previous wait of up to 90 seconds before calling `codex resume`. It still checks
-  for a live terminal or an independent process holding the session.
-- When several Codex terminals use the same directory, rxr records the session
-  only if the PID and session ID in Rex's OSC 7577 reports match exactly one pane.
-- With a full session ID, `rxr resume` normally scans pane records once. With a
-  short prefix, rxr resolves it first, then verifies under the session lock that
-  it still uniquely identifies the same session. rxr limits open-file checks to
-  the relevant agent and lets unrelated sessions resume concurrently.
+- When only the shared Codex server holds a session open, rxr calls `codex resume`
+  directly. Previously, rxr waited up to 90 seconds for the server to release it.
+  For terminals sharing a directory, rxr matches the PID and session ID in Rex's
+  OSC 7577 reports. Directory matching handles spaces in `-C` and `--cd` paths.
+- Lists and restart banners show full IDs when different sessions across panes
+  share a short ID. Prefilled commands use the full ID.
+- Different sessions can resume concurrently. A full ID and its prefix share
+  the same lock. rxr rechecks the prefix under that lock and stops if a required
+  lock is unavailable. Full IDs normally need one pane scan. Open-file checks
+  target the relevant agent. PID reuse across shells preserves the earlier session.
+  Duplicate checks use the newest record for each agent and PID.
+- Ctrl-C during resume handoff restores the previous entries. Interrupting a Rex
+  restore and immediately typing a command now records the restore's exit status.
+  zsh also keeps the final record when its trailing newline is missing.
+- Confirmed missing opencode sessions stay listed. rxr skips them during prefill
+  and checks again before launch. An unreadable database alone leaves the result
+  unknown. `OPENCODE_DB=:memory:` skips disk lookup.
+- Uninstall checks current and recorded Claude Code and zsh directories after
+  `CLAUDE_CONFIG_DIR` or `ZDOTDIR` changes. Older manifests identify previous
+  directories only for `settings.json` or `.zshrc` files the installer created.
+  An unreadable or invalid manifest stops installation and removal.
+- Claude and rxr state directory names containing glob characters are treated
+  literally. Settings after long comment blocks now take effect.
+- Pi and opencode terminate a hook that exceeds 3 seconds and wait for it to
+  exit before sending the next report.
+
+After `brew upgrade rxr`, run `rxr setup`. For a source install, rerun `make install`
+after updating the clone. Existing shells use the updated `rxr-core` on the next
+call. Open a new shell to load the zsh hooks and restart Pi and opencode to load
+their updated plugins.
 
 ## 0.1.1 - 2026-12-04
 
