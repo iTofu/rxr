@@ -1426,6 +1426,26 @@ class CodexPane(Base):
                 self.assertEqual(self.start(procs, self.b), BLOCK_A, opt % d)
                 self.assertIsNone(self.start(procs, self.a), 'not its process dir: ' + opt % d)
 
+    def test_cd_with_spaces_uses_the_real_longer_directory(self):
+        short = os.path.join(self.a, 'my')
+        target = short + ' project'
+        os.mkdir(short)
+        os.mkdir(target)
+        for args in ('-C my project', '--cd=' + target, '-Cmy project -m o3', '--cd my project resume ' + SID_C):
+            with self.subTest(args=args):
+                procs = {601: self.tui(self.a, '/opt/bin/codex ' + args)}
+                self.assertEqual(self.start(procs, target), BLOCK_A)
+                self.assertIsNone(self.start(procs, short))
+
+    def test_cd_with_spaces_and_direct_launch_need_the_pane_report(self):
+        target = os.path.join(self.a, 'my project')
+        os.mkdir(target)
+        procs = {601: self.tui(self.a, '/opt/bin/codex -C my project'), 602: self.tui(target)}
+        report = {'program': 'codex', 'owner': {'pid': 601, 'name': 'codex'},
+                  'command': ['codex', 'resume', SID_C], 'chosen': True}
+        self.assertEqual(self.start(procs, target, reports=lambda b: [report] if b == BLOCK_A else []), BLOCK_A)
+        self.assertIsNone(self.start(procs, target))
+
     def test_two_tuis_one_with_cd_to_the_session_dir(self):
         procs = {601: self.tui(self.a, '/opt/bin/codex --cd ' + self.b), 602: self.tui(self.a)}
         self.assertEqual(self.start(procs, self.b), BLOCK_A)

@@ -633,48 +633,47 @@ def codex_positionals(words, cwd=None):
         if not word.startswith('-'):
             yield word
         elif cwd is not None and (word == '--cd' or word.startswith(('-C', '--cd='))):
-            i = codex_cd_end(words, i, word, cwd)
+            i, _ = codex_cd_end(words, i, word, cwd)
         elif word in CODEX_VALUE_OPTS:
             i += 1
 
 
 def codex_cd_end(words, i, option, cwd):
-    """ps flattens argv. Only consume extra words if they complete a real directory."""
+    """Return the next argument and directory. ps drops quotes around paths with spaces."""
     if option in ('-C', '--cd'):
         if i == len(words):
-            return i
+            return i, cwd
         path = words[i]
         i += 1
     else:
         path = option[5:] if option.startswith('--cd=') else option[2:].removeprefix('=')
-    if not os.path.isabs(path) and not cwd:
-        return i
-    if cwd:
-        path = os.path.join(cwd, path)
-    for end in range(i + 1, len(words)):
-        word = words[end]
-        if word == 'resume' or word.startswith('-') or UUID_RE.fullmatch(word):
-            if os.path.isdir(' '.join([path, *words[i:end]])):
-                return end
-    return i
+    path = os.path.join(cwd, path)
+    if not os.path.isabs(path):
+        return i, path
+    for end in range(i + 1, len(words) + 1):
+        word = words[end] if end < len(words) else ''
+        if word and word != 'resume' and not word.startswith('-') and not UUID_RE.fullmatch(word):
+            continue
+        candidate = ' '.join([path, *words[i:end]])
+        if os.path.isdir(candidate):
+            return end, candidate
+    return i, path
 
 
 def codex_dir(words, cwd):
     """Where a codex TUI starts its sessions: its -C / --cd, relative to its working
     directory cwd, else cwd itself. None when unknown: --worktree, or no cwd."""
-    cd, it = '', iter(words[1:])
-    for w in it:
-        if w == '--':
-            break
+    if not cwd:
+        return None
+    cd, i = cwd, 1
+    while i < len(words) and words[i] != '--':
+        w = words[i]
+        i += 1
         if w == '--worktree' or w.startswith('--worktree='):
             return None
-        if w in ('-C', '--cd'):
-            cd = next(it, '')
-        elif w.startswith('--cd='):
-            cd = w[5:]
-        elif w.startswith('-C'):
-            cd = w[2:].removeprefix('=')  # -Cdir, -C=dir
-    return os.path.realpath(os.path.join(cwd, cd)) if cwd else None
+        if w == '--cd' or w.startswith(('-C', '--cd=')):
+            i, cd = codex_cd_end(words, i, w, cwd)
+    return os.path.realpath(cd)
 
 
 def codex_processes(pids):
