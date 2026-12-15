@@ -34,6 +34,15 @@ class Base(unittest.TestCase):
 # ---------------------------------------------------------------- records
 
 class Records(Base):
+    def test_reused_agent_pid_keeps_the_previous_shells_session(self):
+        core = load_core(self.sb)
+        self.sb.write_records([
+            row('501.1', T1, kind='pi', sid=SID_A, state='run', spid=501, apid=601, cmd='pi'),
+            row('502.2', T2, kind='pi', state='run', spid=502, cmd='pi'),
+        ])
+        core.record_start(self.sb.path(), 'pi', SID_B, 601, 502, '/w', '-')
+        self.assertEqual([(r[0], r[6]) for r in self.sb.read_rows()], [('501.1', SID_A), ('502.2', SID_B)])
+
     def test_old_13_column_rows_read_as_once(self):
         self.sb.write_records([row('100.1', T1, cmd='ls'), row('100.2', T2, cmd='pwd')])
         before = self.sb.read_bytes()
@@ -226,6 +235,69 @@ class Ordering(Base):
     def numbers(self, err):
         return [int(ln.split()[0]) for ln in err.splitlines() if TIME_RE.search(ln)]
 
+    def test_manual_resume_rechecks_opencode_after_prefill(self):
+        import sqlite3
+        sid = 'ses_0123456789abABCDEFGHIJKLMN'
+        db = os.path.join(self.sb.root, 'opencode.db')
+        env = {'OPENCODE_DB': db}
+        con = sqlite3.connect(db)
+        self.addCleanup(con.close)
+        con.execute('create table session_v2 (id text primary key)')
+        con.execute('insert into session_v2 values (?)', (sid,))
+        con.commit()
+        self.sb.write_records([row('100.1', T1, kind='opencode', sid=sid)])
+        self.assertIn('Z\trxr resume ' + sid, self.sb.core('ui', env=env)[1])
+        con.execute('delete from session_v2')
+        con.commit()
+        for arg in (sid, sid[:12]):
+            with self.subTest(arg=arg):
+                rc, out, err = self.sb.core('resume', arg, env=env)
+                self.assertEqual((rc, out), (1, ''), err)
+                self.assertIn(sid, err)
+        con.execute('insert into session_v2 values (?)', (sid,))
+        con.commit()
+        rc, out, err = self.sb.core('resume', sid, env=env)
+        self.assertEqual((rc, out), (0, 'X\t/tmp\topencode\t-s\t%s\n' % sid), err)
+
+    def test_same_prefix_in_another_pane_keeps_the_selected_session(self):
+        other = SID_A[:-1] + '2'
+        self.sb.transcript(SID_A)
+        self.sb.write_records([row('100.1', T1, kind='claude', sid=SID_A, state='run')])
+        self.sb.write_records([row('200.1', T2, kind='claude', sid=other)], block=BLOCK_B)
+        for args in (('ui',), ('ui', '1'), ('boot',)):
+            with self.subTest(args=args):
+                rc, out, err = self.sb.core(*args)
+                self.assertEqual(rc, 0, err)
+                self.assertIn('Z\trxr resume ' + SID_A, out)
+                self.assertIn('session ' + SID_A, err)
+
+    def test_deleted_opencode_session_is_listed_but_never_prefilled(self):
+        import sqlite3
+        sid = 'ses_0123456789abABCDEFGHIJKLMN'
+        db = os.path.join(self.sb.root, 'opencode.db')
+        env = {'OPENCODE_DB': db}
+        con = sqlite3.connect(db)
+        self.addCleanup(con.close)
+        con.execute('create table session_v2 (id text primary key)')
+        self.sb.transcript(SID_A)
+        self.sb.write_records([row('100.1', T1, kind='claude', sid=SID_A),
+                               row('100.2', T2, kind='opencode', cmd='opencode -s ' + sid)])
+        before = self.sb.read_bytes()
+        rc, out, err = self.sb.core('ui', env=env)
+        self.assertEqual((rc, out), (0, 'Z\trxr resume %s  # claude --resume %s\n' % (SID_A, SID_A)))
+        self.assertIn('a1000000', lines_with(err, '← prefilled')[0])
+        self.assertIn(sid[:12], err)
+        rc, out, err = self.sb.core('ui', '1', env=env)
+        self.assertEqual((rc, out), (1, ''))
+        self.assertNotIn('← prefilled', err)
+        self.assertIn('Entry 1', err)
+        con.execute('insert into session_v2 values (?)', (sid,))
+        con.commit()
+        for args in ((), ('1',)):
+            rc, out, err = self.sb.core('ui', *args, env=env)
+            self.assertEqual((rc, out), (0, 'Z\trxr resume %s  # opencode -s %s\n' % (sid, sid)))
+        self.assertEqual(self.sb.read_bytes(), before)
+
     def test_oldest_on_top_newest_is_one(self):
         self.sb.write_records([
             row('h%d.1' % DEAD, T1, kind='claude', sid=SID_A, state='exit'),
@@ -283,6 +355,18 @@ class Ordering(Base):
         self.assertLess(err.index('pane bbbbbbbb'), err.index('pane aaaaaaaa'))
         self.assertIn('cannot reach the Rex Server', err)
         self.assertIn('rxr resume <session ID>', err)
+
+    def test_all_panes_show_unambiguous_session_ids(self):
+        other = SID_A[:-1] + '2'
+        self.sb.write_records([row('100.1', T1, kind='claude', sid=SID_A, n=2),
+                               row('100.2', T2, kind='claude', sid=SID_B)])
+        self.sb.write_records([row('200.1', T3, kind='claude', sid=other),
+                               row('200.2', T4, kind='claude', sid=SID_B)], block=BLOCK_B)
+        rc, out, err = self.sb.core('ui', '-a')
+        self.assertEqual((rc, out), (0, ''))
+        self.assertIn('session %s ×2' % SID_A, err)
+        self.assertIn('session ' + other, err)
+        self.assertEqual(err.count('session b2000000 '), 2, 'one session in two panes keeps its short ID')
 
     def test_empty_pane(self):
         rc, out, err = self.sb.core('ui')
@@ -629,6 +713,13 @@ class Config(Base):
         self.write('lang = zh\nlang = fr\n')
         self.assertEqual(self.ok('get', 'lang')[0], 'zh\n', 'a bad later line does not undo a good one')
 
+    def test_set_after_long_comments_takes_effect(self):
+        comments = '# comment\n' * 6600
+        self.write(comments)
+        self.ok('set', 'lang', 'zh')
+        self.assertEqual(self.read(), comments + 'lang = zh\n')
+        self.assertEqual(self.ok('get', 'lang')[0], 'zh\n')
+
     def test_precedence_config_then_locale(self):
         en, zh = 'nothing recorded in this pane yet', '这个窗格还没有记录'
 
@@ -708,6 +799,25 @@ class Config(Base):
 # ---------------------------------------------------------------- resume
 
 class Resume(Base):
+    def test_newer_session_for_the_same_pid_supersedes_an_interrupted_one(self):
+        core = load_core(self.sb)
+        self.sb.write_records([row('501.1', T1, kind='pi', sid=SID_A, state='run', spid=501, apid=601)])
+        self.sb.write_records([row('502.2', T2, kind='pi', sid=SID_B, state='run', spid=502, apid=601)],
+                              block=BLOCK_B)
+        with mock.patch.object(core, 'alive', return_value=True), \
+                mock.patch.object(core, 'proc', return_value=(502, 'pi', 'pi')):
+            self.assertEqual(core.running('pi', SID_A), [])
+            self.assertEqual(core.running('pi', SID_B), [601])
+
+    def test_extra_spaces_in_resume_still_claim_the_session(self):
+        pid = os.getpid()
+        self.sb.write_records([row('h100.1', T1, kind='pi', sid=SID_A),
+                               row('%d.2' % pid, T2, state='run', spid=pid, cmd='rxr  resume ' + SID_A)])
+        self.assertEqual(self.sb.core('resume', SID_A, env={'RXR_SPID': str(pid)})[0], 0)
+        rc, out, err = self.sb.core('resume', SID_A, block=BLOCK_B)
+        self.assertEqual((rc, out), (1, ''), err)
+        self.assertIn('already running', err)
+
     def test_usage_and_not_found(self):
         rc, out, err = self.sb.core('resume')
         self.assertEqual(rc, 2)
@@ -985,6 +1095,15 @@ class CodexResume(Base):
                 self.assertEqual(core.resume([SID_C[:8]]), rc)
                 running.assert_not_called()
 
+    def test_unavailable_pane_lock_never_rewrites_the_record_or_launches(self):
+        core = load_core(self.sb)
+        os.mkdir(core.lock_file(self.sb.path()))
+        before = self.sb.read_bytes()
+        rc, out, err = self.sb.core('resume', SID_C, env={'RXR_SPID': '777'})
+        self.assertEqual((rc, out), (1, ''), err)
+        self.assertIn('could not lock', err)
+        self.assertEqual(self.sb.read_bytes(), before)
+
     def test_unavailable_resume_lock_refuses_without_claiming(self):
         os.mkdir(os.path.join(self.sb.state, '.lock-resume'))
         rc, out, err = self.sb.core('resume', SID_C, env={'RXR_SPID': '777'})
@@ -1012,6 +1131,15 @@ class CodexResume(Base):
         self.assertEqual(sum(out.startswith('X\t') for out, _ in result), 1)
         self.assertEqual(sum('already running' in err for _, err in result), 1)
         self.assertTrue(all(len(self.sb.read_rows(b)) == 1 for b, _, _ in callers))
+
+    def test_ctrl_c_while_sending_the_launch_restores_the_previous_row(self):
+        core = load_core(self.sb)
+        before = self.sb.read_rows()[0]
+        env = {'RXR_SPID': '777', 'REX_BLOCK': BLOCK_A}
+        with mock.patch.dict(os.environ, env), mock.patch.object(sys, 'stderr', io.StringIO()), \
+                mock.patch.object(sys.stdout, 'write', side_effect=KeyboardInterrupt):
+            self.assertEqual(core.resume([SID_C]), 130)
+        self.assertEqual([r[:13] for r in self.sb.read_rows()], [before])
 
     def test_ctrl_c_during_check(self):
         core = load_core(self.sb)
@@ -1137,7 +1265,7 @@ class TestEnvironment(unittest.TestCase):
 
 # ---------------------------------------------------------------- rex labels and gc
 
-FAKE_REX = r'''#!/usr/bin/python3 -I
+FAKE_REX = r'''#!%s -I
 import json, sys
 a = [x for x in sys.argv[1:] if not x.startswith('--') and x != '3s']
 if a == ['ls']:
@@ -1149,13 +1277,26 @@ elif a[:2] == ['block', 'ls']:
     print(json.dumps({'blocks': [{'block_id': 'block:rxrtest-aaaaaaaa'}]}))
 else:
     sys.exit(1)
-'''
-needs_usr_bin_python = unittest.skipUnless(os.access('/usr/bin/python3', os.X_OK),
-                                           'the fake rex runs /usr/bin/python3')
+''' % sys.executable
 
 
 class RexLayout(Base):
-    @needs_usr_bin_python
+    def test_literal_state_path_for_cross_pane_lookup_and_gc(self):
+        self.sb.fake('rex', FAKE_REX)
+        root = os.path.join(self.sb.root, 'state[1]')
+        env = {'XDG_STATE_HOME': root}
+        self.sb.state = os.path.join(root, 'rxr')
+        self.sb.transcript(SID_A)
+        self.sb.write_records([row('100.1', T1, kind='claude', sid=SID_A, state='run')])
+        self.sb.write_records([row('200.1', T2, kind='claude', sid=SID_A)], block=BLOCK_B)
+        rc, out, err = self.sb.core('boot', env=env)
+        self.assertEqual((rc, out), (0, ''), err)
+        self.assertIn('was resumed later', err)
+        rc, out, err = self.sb.core('ui', '-a', env=env)
+        self.assertEqual(len(lines_with(err, 'session a1000000')), 2)
+        self.assertEqual(self.sb.core('gc', env=env)[0], 0)
+        self.assertTrue(os.path.isfile(os.path.join(self.sb.state, '.closed', BLOCK_B[6:])))
+
     def test_pane_labels(self):
         self.sb.fake('rex', FAKE_REX)
         self.sb.write_records([row('100.1', T2, cmd='ls')], block=BLOCK_A)
@@ -1166,7 +1307,6 @@ class RexLayout(Base):
         rc, out, err = self.sb.core('ui', '-a', env={'LANG': 'zh_CN.UTF-8'})
         self.assertIn('work / 标签页 1「api」 / 窗格 1（就是这里）', err)
 
-    @needs_usr_bin_python
     def test_gc_keeps_live_and_recent_panes(self):
         self.sb.fake('rex', FAKE_REX)
         self.sb.write_records([row('100.1', T1)], block=BLOCK_A)
@@ -1182,7 +1322,6 @@ class RexLayout(Base):
         self.assertFalse(os.path.exists(mark))
         self.assertTrue(os.path.exists(self.sb.path(BLOCK_A)))
 
-    @needs_usr_bin_python
     def test_only_pane_records_are_listed_and_collected(self):
         """The state directory holds more than records: install.py's manifest, *.tmp, .seen-*."""
         self.sb.fake('rex', FAKE_REX)

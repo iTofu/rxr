@@ -129,11 +129,11 @@ CONFIG = os.path.join(xdg('XDG_CONFIG_HOME', '.config'), 'rxr', 'config')
 KEYS = {'lang': ('auto', 'en', 'zh')}  # key: allowed values, the first is the default
 
 
-def parse_config(text):
-    """{key: value} of a config file's text: known keys with an allowed value, the last
+def parse_config(lines):
+    """{key: value} of a config file: known keys with an allowed value, the last
     one wins. Anything else (comments, unknown keys, bad values) is ignored."""
     out = {}
-    for line in text.split('\n'):
+    for line in lines:
         k, v = config_line(line)
         if k in KEYS and v in KEYS[k]:
             out[k] = v
@@ -150,7 +150,7 @@ def config_line(line):
 def read_config():
     try:
         with open(CONFIG, encoding='utf-8', errors='replace') as f:
-            return parse_config(f.read(1 << 16))
+            return parse_config(f)
     except OSError:
         return {}  # missing or unreadable: defaults; never get in the way of a hook
 
@@ -226,6 +226,7 @@ MSG = {
     'ui.range': ('rxr: there is no entry %s (this pane has %d)', 'rxr：没有第 %s 条（这个窗格有 %d 条）'),
     'ui.none': ('No agent session in this pane can be resumed.', '这个窗格没有能接回的 agent 会话。'),
     'ui.no_id': ('Entry %d has no session ID; it cannot be resumed.', '第 %d 条没有会话 ID，接不回。'),
+    'ui.missing': ('Entry %d was not found in the opencode database.', '在 opencode 数据库中找不到第 %d 条会话。'),
     'all.empty': ('rxr: nothing recorded yet.', 'rxr：还没有任何记录。'),
     'all.here': (' (this pane)', '（就是这里）'),
     'all.no_rex': ('(cannot reach the Rex Server, so pane names are not shown)',
@@ -242,6 +243,8 @@ MSG = {
     'resume.usage': ('usage: rxr resume <session ID>', '用法：rxr resume <会话 ID>'),
     'resume.ambiguous': ('rxr: %s matches more than one session; give the full ID.',
                          'rxr：%s 对应不止一个会话，请写完整 ID。'),
+    'resume.opencode_missing': ('rxr: session %s was not found in the opencode database.',
+                                'rxr：在 opencode 数据库中找不到会话 %s。'),
     'resume.not_found': ('rxr: session %s not found (not in rxr records, nor in the session stores '
                          'of Claude Code / agy / Codex / Copilot CLI / Pi / opencode).',
                          'rxr：找不到会话 %s（rxr 的记录里没有，Claude Code / agy / Codex / Copilot CLI / Pi / '
@@ -506,7 +509,7 @@ def shell_owned(e):
 
 
 def all_panes():
-    for path in glob.glob(os.path.join(STATE, '*')):
+    for path in glob.glob(os.path.join(glob.escape(STATE), '*')):
         name = os.path.basename(path)
         if PANE_RE.fullmatch(name) and os.path.isfile(path):
             yield 'block:' + name, load(path)
@@ -1052,7 +1055,9 @@ def _record_start(path, agent, sid, apid, spid, cwd, lcwd):
     entries = load(path)
     now = int(time.time())
     state = 'unk' if agent == 'agy' else 'run'  # what a start leaves a row the shell does not own in
-    e = latest(x for x in entries if x['apid'] == str(apid) and x['state'] in ('run', 'unk'))
+    # An interrupted row can outlive its process and see its PID reused by a new shell.
+    e = latest(x for x in entries if x['apid'] == str(apid) and x['spid'] == str(spid)
+               and x['kind'] == agent and x['state'] in ('run', 'unk'))
     if (e and e['sid'] == sid and now - int_(e['t1']) < 60 and e['lcwd'] == clean(lcwd)
             and (shell_owned(e) or e['state'] == state)):
         return False  # agy PreInvocation fires every turn; nothing new
@@ -1141,6 +1146,16 @@ def short_id(sid):
     return sid[:12] if sid.startswith('ses_') else sid[:8]
 
 
+def display_ids(panes):
+    """A prefix must identify one session across all panes, even in a single-pane list."""
+    groups = {}
+    for _, entries in panes:
+        for e in entries:
+            if has_id(e):
+                groups.setdefault(short_id(e['sid']), set()).add(e['sid'])
+    return {sid: prefix if len(ids) == 1 else sid for prefix, ids in groups.items() for sid in ids}
+
+
 def native_argv(kind, sid):
     return [w.replace('{}', sid) for w in NATIVE[kind]]
 
@@ -1198,7 +1213,7 @@ def state_label(e, short=False):
 
 
 def claude_transcripts(sid):
-    return glob.glob(os.path.join(CLAUDE, 'projects', '*', glob.escape(sid) + '.jsonl'))
+    return glob.glob(os.path.join(glob.escape(CLAUDE), 'projects', '*', glob.escape(sid) + '.jsonl'))
 
 
 def latest_file(paths):
@@ -1284,7 +1299,9 @@ def opencode_dbs():
     """opencode's databases: $OPENCODE_DB, else opencode.db and the per-channel
     opencode-<channel>.db of its data directory (opencode 1.x and 2.x)."""
     db = os.environ.get('OPENCODE_DB', '')
-    if db and db != ':memory:':
+    if db == ':memory:':
+        return []  # no session survives the process
+    if db:
         return [db if db.startswith('/') else os.path.join(OPENCODE, db)]
     return glob.glob(os.path.join(glob.escape(OPENCODE), 'opencode*.db'))
 
@@ -1401,7 +1418,7 @@ def boot():
         return 0  # the agent already deleted that session
 
     kind, sid = subj['kind'], subj['sid']
-    later = later_pane(block, subj)
+    shown, later = banner_session(block, subj)
     if subj['state'] == 'unk':
         case = 'unknown'
     elif subj['state'] == 'exit':
@@ -1411,7 +1428,7 @@ def boot():
 
     head = '  ' + c(YELLOW, name_of(kind)) + '  '
     if has_id(subj):
-        head += '%s %s  ' % (noun(kind), safe(short_id(sid)))
+        head += '%s %s  ' % (noun(kind), safe(shown))
     if case == 'interrupted':
         head += c(RED, t('interrupted.restart')) + '  ' + c(GRAY, t('banner.last_seen', when(subj['t1'])))
     elif case == 'exited':
@@ -1459,13 +1476,18 @@ def boot():
     return 0
 
 
-def later_pane(block, subj):
-    """Another pane that took the same session over after subj, or None."""
+def banner_session(block, subj):
+    """Display ID and the last pane to take over this session, from the same snapshot."""
     if not has_id(subj):
-        return None
-    hit = newest(lambda e: e['kind'] == subj['kind'] and e['sid'] == subj['sid']
-                 and int_(e['t0']) > int_(subj['t0']))
-    return hit[0] if hit and hit[0] != block else None
+        return None, None
+    panes = list(all_panes())
+    shown = display_ids(panes).get(subj['sid'], subj['sid'])
+    latest_block, start = block, int_(subj['t0'])
+    for b, entries in panes:
+        for e in entries:
+            if e['kind'] == subj['kind'] and e['sid'] == subj['sid'] and int_(e['t0']) > start:
+                latest_block, start = b, int_(e['t0'])
+    return shown, latest_block if latest_block != block else None
 
 
 def resumable(entries):
@@ -1476,9 +1498,9 @@ def resumable(entries):
 def earlier(agent, block):
     """The gray line that points at an older agent session in the pane."""
     what = name_of(agent['kind'])
+    shown, later = banner_session(block, agent)
     if has_id(agent):
-        what += ' %s %s%s' % (noun(agent['kind']), safe(short_id(agent['sid'])), times(agent))
-    later = later_pane(block, agent)
+        what += ' %s %s%s' % (noun(agent['kind']), safe(shown), times(agent))
     st = (t('later_in', label_of(later)) if later else
           t({'exit': 'exited', 'unk': 'unknown'}.get(agent['state'], 'interrupted')))
     return c(GRAY, t('banner.earlier', what, st))
@@ -1520,6 +1542,11 @@ def cmd_state(e):
 
 # ---------------------------------------------------------------- rxr
 
+def can_prefill(e):
+    # opencode 2.x can create a new session for a deleted ID on the first prompt.
+    return has_id(e) and (e['kind'] != 'opencode' or transcript_exists(e['kind'], e['sid']))
+
+
 def ui(args):
     if args and args[0] == '-a':
         return show_all()
@@ -1534,36 +1561,40 @@ def ui(args):
         if not 1 <= n <= len(entries):
             err(t('ui.range', args[0], len(entries)))
             return 2
-        pick = entries[n - 1]
+        entry = entries[n - 1]
+        pick = entry if can_prefill(entry) else None
     else:
-        pick = next((e for e in entries if has_id(e)), None)
-    print_table(entries, mark=pick if pick is not None and has_id(pick) else None)  # only what is prefilled
+        pick = next((e for e in entries if can_prefill(e)), None)
+    ids = display_ids(all_panes()) if any(map(has_id, entries)) else {}
+    print_table(entries, ids, mark=pick)
     err('  ' + c(GRAY, seen_line()))
     if pick is None:
+        if args:
+            err(t('ui.missing' if has_id(entry) else 'ui.no_id', n))
+            return 1
         err(t('ui.none'))
         return 0
-    if not has_id(pick):
-        err(t('ui.no_id', entries.index(pick) + 1))
-        return 1
     print('Z\t' + resume_line(pick['kind'], pick['sid']))
     return 0
 
 
-def row(i, e):
+def row(i, e, ids):
     kind = name_of(e['kind']) if e['kind'] != 'cmd' else t('command')
     text, col = state_label(e, short=True)
-    what = '%s %s' % (noun(e['kind']), safe(short_id(e['sid']))) if has_id(e) else display_cmd(e)
-    what = clip(what, times(e), 40)
+    if has_id(e):
+        what = '%s %s%s' % (noun(e['kind']), safe(ids.get(e['sid'], e['sid'])), times(e))
+    else:
+        what = clip(display_cmd(e), times(e), 40)
     return ['%d' % i, when(e['t0']), c(YELLOW, kind) if e['kind'] != 'cmd' else kind,
             c(col, text), what, tilde(e['cwd'])]
 
 
-def print_table(entries, mark=None, indent='  '):
+def print_table(entries, ids, mark=None, indent='  '):
     """entries newest first; #1 is the newest (what `rxr N` means), but it is printed
     last, so the list reads oldest to newest down to the prompt like a terminal."""
     numbered = list(enumerate(entries, 1))[::-1]
     head = ['#'] + [t(k) for k in ('col.time', 'col.type', 'col.state', 'col.what', 'col.dir')]
-    rows = [head] + [row(i, e) for i, e in numbered]
+    rows = [head] + [row(i, e, ids) for i, e in numbered]
     widths = [max(width(r[k]) for r in rows) for k in range(6)]
     for n, r in enumerate(rows):
         line = indent + '  '.join(pad(r[k], widths[k]) for k in range(5)) + '  ' + r[5]
@@ -1592,13 +1623,14 @@ def show_all():
     panes.sort(key=lambda p: max(int_(e['t0']) for e in p[1]))  # most recent pane last, by the prompt
     labels = pane_labels()
     here = os.environ.get('REX_BLOCK', '')
+    ids = display_ids(panes)
     for b, es in panes:
         if b in labels:
             head = '%s%s  %s' % (labels[b], t('all.here') if b == here else '', safe(b.removeprefix('block:')[-8:]))
         else:
             head = label_of(b)
         err(c(GRAY, '── ' + head))
-        print_table(sorted(es, key=lambda e: int_(e['t0']))[::-1], indent='  ')
+        print_table(sorted(es, key=lambda e: int_(e['t0']))[::-1], ids)
         err('')
     if not labels:
         err(c(GRAY, t('all.no_rex')))
@@ -1649,22 +1681,29 @@ def running(kind, sid, panes=None):
     elif kind == 'agy':
         pids.update(lsof_pids(kind, [os.path.join(AGY, 'presence', sid + '.lock')]))
     me = os.environ.get('RXR_SPID', '')
+    agents = {}
     for _, es in all_panes() if panes is None else panes:
         for e in es:
-            # A TUI's original argv is stale after /new or /resume. Its hook knows
-            # which ID is on screen now.
-            if resumed and e['kind'] == 'codex' and e['state'] == 'run' and e['sid'] != sid:
-                resumed.discard(int_(e['apid']))
-            if e['kind'] != kind or e['sid'] != sid:
+            if e['kind'] != kind:
                 continue
-            if e['state'] in ('run', 'unk') and alive(e['apid']):  # a live agent process
-                pr = proc(e['apid'])
-                if pr and agent_of(pr[1]) == kind:
-                    pids.add(int(e['apid']))
-            elif (shell_owned(e) and e['state'] == 'run' and e['apid'] == '-' and e['spid'] != me
+            # Only the newest use of an agent PID can still be running.
+            pid = e['apid']
+            if pid != '-':
+                if pid not in agents or int_(e['t0']) > int_(agents[pid]['t0']):
+                    agents[pid] = e
+            elif (e['sid'] == sid and shell_owned(e) and e['state'] == 'run' and e['spid'] != me
                   and alive(e['spid'])):
                 # Another shell has claimed the session before its agent could report.
                 pids.add(int(e['spid']))
+    for pid, e in agents.items():
+        if e['sid'] != sid:
+            if resumed and e['state'] == 'run':  # argv is stale after /new or /resume
+                resumed.discard(int_(pid))
+            continue
+        if e['state'] in ('run', 'unk') and alive(pid):
+            pr = proc(pid)
+            if pr and agent_of(pr[1]) == kind:
+                pids.add(int(pid))
     return sorted(pids | resumed)
 
 
@@ -1785,35 +1824,52 @@ def _resume(args):
 
 def go(kind, sid, e):
     """Claim the session for this shell and tell rxr.zsh to run the agent's resume command."""
+    if kind == 'opencode' and not transcript_exists(kind, sid):
+        err(t('resume.opencode_missing', safe(sid)))
+        return 1
     rec = e['cwd'] if e and e['cwd'] != '-' else None
     rec = (claude_cwd(sid) if kind == 'claude' else None) or rec  # after a /cd: where the session is now
     cwd = rec if rec and os.path.isdir(rec) else os.getcwd()
     if cwd != rec:
         err(c(GRAY, t('resume.dir_gone' if rec else 'resume.no_dir', tilde(cwd))))
-    err(c(GRAY, t('resume.go', dir=tilde(cwd), name=NAMES[kind], sid=safe(sid))))
-    claim(dict(kind=kind, sid=sid, cwd=cwd, flags='-'))
-    print('\t'.join(['X', cwd] + native_argv(kind, sid)))
-    return 0
+
+    def launch():
+        err(c(GRAY, t('resume.go', dir=tilde(cwd), name=NAMES[kind], sid=safe(sid))))
+        print('\t'.join(['X', cwd] + native_argv(kind, sid)), flush=True)
+        return 0
+
+    return claim(dict(kind=kind, sid=sid, cwd=cwd, flags='-'), launch)
 
 
-def claim(fields):
+def claim(fields, launch=None):
     """Tag the shell's running `rxr resume` row with the session (fields) right away, as agy
     only reports a resumed conversation at its next model call; None: remove that row."""
     spid, block = os.environ.get('RXR_SPID', ''), os.environ.get('REX_BLOCK', '')
     if not spid.isdigit() or not in_pane(block):
-        return
+        return launch() if launch else 0
     path = pane_file(block)
-    with locked(lock_file(path)):
+    with locked(lock_file(path)) as acquired:
+        if not acquired:
+            if launch:
+                err(t('resume.lock'))
+            return 1
         entries = load(path)
         e = latest(x for x in entries if shell_owned(x) and x['kind'] == 'cmd' and x['state'] == 'run'
-                   and x['spid'] == spid and x['apid'] == '-' and x['cmd'].startswith('rxr resume'))
+                   and x['spid'] == spid and x['apid'] == '-' and x['cmd'].split(None, 2)[:2] == ['rxr', 'resume'])
         if not e:
-            return
+            return launch() if launch else 0
+        previous = [x for x in entries if x is not e]
         if fields is None:
-            save(path, [x for x in entries if x is not e])
-            return
+            save(path, previous)
+            return 0
         e.update(fields)
-        save(path, fold_into(e, entries))
+        try:
+            save(path, fold_into(e, entries))
+            return launch()
+        except KeyboardInterrupt:
+            # Restore the rows folded into the claim before releasing the pane lock.
+            save(path, previous)
+            raise
 
 
 def show_help():
@@ -1969,11 +2025,11 @@ def gc():
                     os.remove(p)
                 except FileNotFoundError:
                     pass
-    for p in glob.glob(os.path.join(CLOSED, '*')):  # markers whose record is gone, or never was one
+    for p in glob.glob(os.path.join(glob.escape(CLOSED), '*')):  # markers whose record is gone, or never was one
         name = os.path.basename(p)
         if not PANE_RE.fullmatch(name) or not os.path.isfile(os.path.join(STATE, name)):
             os.remove(p)
-    for p in glob.glob(os.path.join(STATE, '*.tmp')):  # leftovers of interrupted writes
+    for p in glob.glob(os.path.join(glob.escape(STATE), '*.tmp')):  # leftovers of interrupted writes
         if now - os.stat(p).st_mtime > 3600:
             os.remove(p)
     return 0

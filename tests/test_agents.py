@@ -334,6 +334,18 @@ class AgyHook(Base):
 # ---------------------------------------------------------------- the agents' stores
 
 class Stores(Base):
+    def test_claude_config_path_is_literal(self):
+        cfg = os.path.join(self.sb.root, 'Claude [work]')
+        project = os.path.join(cfg, 'projects', '-old')
+        os.makedirs(project)
+        moved = self.sb.root
+        with open(os.path.join(project, SID_A + '.jsonl'), 'w') as f:
+            f.write(json.dumps({'type': 'relocated', 'relocatedCwd': moved}) + '\n')
+        env = {'CLAUDE_CONFIG_DIR': cfg}
+        self.sb.write_records([row('h%d.1' % DEAD, T1, kind='claude', sid=SID_A, state='run')])
+        self.assertIn('Z\trxr resume ' + SID_A, self.sb.core('boot', env=env)[1])
+        self.assertEqual(self.sb.core('resume', SID_A, env=env)[1].split('\t')[1], moved)
+
     def make_db(self, path, ids=(), table=True, v2_ids=None):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         con = sqlite3.connect(path)
@@ -412,6 +424,11 @@ class Stores(Base):
         self.make_db(os.path.join(c.OPENCODE, 'rel.db'), [OC_B])
         with mock.patch.dict(os.environ, {'OPENCODE_DB': 'rel.db'}):
             self.assertIs(c.stored('opencode', OC_B), True, 'relative: in the data directory')
+
+    def test_opencode_memory_db_does_not_offer_a_disk_session(self):
+        self.make_db(os.path.join(self.core.OPENCODE, 'opencode.db'), [OC_A])
+        self.sb.write_records([row('h%d.1' % DEAD, T1, kind='opencode', sid=OC_A, state='run')])
+        self.assertEqual(self.sb.core('boot', env={'OPENCODE_DB': ':memory:'}), (0, '', ''))
 
     def test_opencode_query_is_read_only_and_exact(self):
         c = self.core
@@ -504,6 +521,7 @@ class Offer(Base):
         os.makedirs(proj)
         for kind, sid, name, native in self.CASES:
             with self.subTest(kind):
+                self.store(kind, sid)
                 self.sb.write_records([row('h%d.1' % DEAD, T1, kind=kind, sid=sid, cwd=proj)])
                 rc, out, err = self.sb.core('resume', sid[:10])
                 self.assertEqual((rc, out), (0, '\t'.join(['X', proj] + native) + '\n'), err)
