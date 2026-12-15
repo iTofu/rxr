@@ -55,7 +55,7 @@ $ rxr
 $ rxr resume 3f2a9c1e-…  # claude --resume 3f2a9c1e-…
 ```
 
-Sessions you quit on purpose stay in the list too, not just ones a restart cut off. To get the last one back later in the same pane, type `rxr`, even if you've run other commands since. It prefills the resume command for the newest agent session, so you don't have to look up the session ID; press Enter to resume.
+Sessions you quit on purpose also stay in the list. Type `rxr` in the same pane to prefill the latest available session, even after running other commands. Press Enter to resume.
 
 ## What rxr records
 
@@ -80,7 +80,8 @@ The command's first word decides, so `npx opencode` counts as a plain command. A
   Nothing is pre-filled for a session that was resumed later in another pane, and there is no banner for a session the agent has since deleted.
 - **Repeats collapse.** The same session, or the same command line in the same directory, takes one row with a `×N` count.
 - **Newest at the bottom.** Lists read like a terminal: oldest on top, newest right above the prompt. Entry 1 is the newest. Times are local and shown to the second (`MM-DD HH:MM:SS`).
-- **Avoiding duplicate resumes.** When `rxr resume` finds a live session, it refuses and tells you where it runs. If two shells try to resume the same session at once, only one proceeds. A refused or cancelled attempt leaves no entry. Codex's shared server can keep a session loaded after the terminal disconnects. In that case rxr calls `codex resume` immediately and lets Codex reconnect. rxr checks recorded terminals, explicit Codex resumes by ID and independent processes holding the session. It may miss a client connected through the shared server without a terminal record. For Copilot CLI, Pi and opencode, the check relies on rxr's own records.
+- **Avoiding duplicate resumes.** Different sessions can resume concurrently. For the same session, `rxr resume` checks for a live owner under a lock, even when one shell uses a prefix and another uses the full ID. It stops if it cannot get a required lock. Ctrl-C during the check or handoff restores the previous history and returns 130. If an agent reuses a PID, rxr checks the newest record for that agent and PID.
+- **Codex resume.** When only the shared Codex server holds the session, rxr calls `codex resume` directly. Previously, rxr waited up to 90 seconds for the server to release the session. rxr checks recorded terminals, explicit resumes by ID and independent writers. It may miss a client connected through the shared server without a terminal record. For Copilot CLI, Pi and opencode, the check relies on rxr's own records.
 - **Typed resumes count.** `claude -r` / `--resume <ID>`, `codex resume <ID>`, `agy -r` / `--resume` / `--conversation <ID>`, `copilot -r` / `--resume <ID>`, `pi --session <ID>` and `opencode -s` / `--session <ID>` typed at the prompt are recognized as that session right away, before the agent reports it: `rxr resume` in another pane refuses it at once.
 - **Not inside tmux or screen.** A tmux or screen session started from a Rex pane inherits that pane's ID, which would be wrong for its own panes, so rxr records nothing and shows nothing there.
 - **Language.** English by default, Chinese when the first non-empty one of `LC_ALL`, `LC_MESSAGES`, `LANG` starts with `zh`. `rxr config set lang en` or `zh` overrides the locale (see [Configuration](#configuration)); the banner, `rxr` and the installer all follow it. Colors are off when `NO_COLOR` is set or stderr is not a terminal.
@@ -107,7 +108,7 @@ The installer skips an agent whose directory (`~/.claude`, `~/.codex`, `~/.gemin
 
 Codex ignores new hooks until you approve them: after installing, open Codex, run `/hooks`, and approve the rxr entries. The installer reminds you whenever it changes the Codex hooks.
 
-When Codex runs through a shared server, rxr looks for an interactive terminal in the session directory. It uses the TUI's `-C` / `--cd` directory or its working directory and excludes batch commands such as `codex exec`. When several terminals match, rxr queries each candidate Rex pane's `program_resume_records` in the background. It matches the process ID and session ID that Codex reports through OSC 7577, retrying briefly because the report can arrive after the start hook. A unique match identifies the pane. rxr builds its own resume command from the ID.
+When Codex runs through a shared server, rxr matches interactive terminals by working directory, including `-C` and `--cd` paths with spaces. If several terminals match, rxr briefly retries Rex's `program_resume_records` query in the background. It records the session only when the PID and session ID in the OSC 7577 reports identify a single pane. rxr builds the resume command from the ID.
 
 Older versions of Codex or Rex may lack these reports. A shared TUI started with `--worktree` may also be hard to locate by directory. If you see only a plain command, run `rxr resume <full session ID>` in the original directory. rxr also recognizes a typed `codex resume <ID>` from the command line.
 
@@ -115,7 +116,8 @@ Copilot CLI, Pi and opencode:
 
 - Copilot CLI: only its interactive UI on a terminal is recorded; `copilot -p` / `--prompt`, `--acp` and its subcommands are not. Copilot CLI runs as a launcher and a child of the same name; rxr records the launcher, the process your shell started.
 - Pi: the extension reports only Pi's interactive UI with a saved session, not `--print`, `--mode json` / `rpc` or `--no-session`. A session kept with `--session-dir` is found only when the same directory is set in `PI_CODING_AGENT_SESSION_DIR` or Pi's `sessionDir` setting, and `pi --session <ID>` finds it only that way too. Pi 1.7.0 and later also tell the terminal how to resume themselves (OSC 7577); rxr works alongside that the same way as with Rex's own restore (see below).
-- opencode: supports opencode 1.x and 2.x (their TUI plugins; a server plugin would not do, as it does not run in the pane). Only the `opencode` command is supported (`opencode2` and `opencode2-node` are not). The plugin reports the session the TUI shows (for a sub-agent's session, the root session it belongs to; in 2.x with multiple tabs open, only the currently active root session), looking once a second. Before offering a session, rxr checks read-only that it is still in opencode's database (`select 1 from session_v2 where id = ?` when `session_v2` exists, else `select 1 from session where id = ?`, nothing else is read); in 2.x, passing `-s <ID>` for a missing session uses that ID when the first prompt creates a new session. If opencode 2.x migrated an older `tui.json` into `cli.json`, `cli.json` may keep a harmless unused `rxr-opencode.ts` path entry while 2.x loads `plugins/rxr/tui.ts`; it stays harmless after uninstall too, as 2.x takes it for unsupported, shows no toast and leaves it out of its plugin list.
+- **opencode** 1.x and 2.x work with rxr through the `opencode` command only. Its TUI plugin checks the active root session once a second, including when you view a sub-agent. After migration, 2.x loads `plugins/rxr/tui.ts` and ignores any old `rxr-opencode.ts` entry in `cli.json`.
+- **Missing opencode sessions** stay in the list. When a read-only database check confirms a session is missing, `rxr` skips it and `rxr N` reports the missing entry. `rxr resume` checks again before launch because opencode 2.x can create a new session with a missing ID. An unreadable database alone leaves the result unknown. `OPENCODE_DB=:memory:` disables disk lookup.
 - `/new`, `/clear`, `/resume` and the like in the same process move the pane's entry to the new session.
 
 ## Install
@@ -157,33 +159,32 @@ Open a new shell in a Rex pane to start recording.
 
 ### Upgrade
 
-With Homebrew:
+For Homebrew, run `rxr setup` after upgrading to refresh the hooks and plugins.
 
 ```sh
 brew upgrade rxr && rxr setup
 ```
 
-The hook entries and the `~/.zshrc` line still point at the same path, so they stay as they are and Codex doesn't ask you to approve its hooks again. `rxr setup` only refreshes rxr's own plugin files (Pi's extension, opencode's plugin) when the new version changed them.
+If the Codex hook commands stay the same, your existing approval still applies.
 
-From a clone:
+For a source install, run these commands in your clone.
 
 ```sh
-cd rxr
 git pull && make install
 ```
 
-Pass the same `PYTHON=` again if you pinned one; otherwise `rxr-core` is pinned to the `python3` that runs the installer.
+If you pinned Python, pass the same `PYTHON=` value to `make install` again. The default is the `python3` running the installer.
 
-Either way, open a new shell afterwards.
+Open a new shell in Rex to load the updated zsh hooks. Existing shells pick up the new `rxr-core` on the next call. Restart Pi and opencode to load their updated plugins.
 
 ## Usage
 
 ```text
-rxr               list this pane's entries and prefill the resume command of its newest agent session
-rxr N             prefill entry N (1 is the newest)
+rxr               list this pane's entries and prefill the newest available agent session
+rxr N             prefill entry N if available (1 is the newest)
 rxr -a            list the entries of all panes, closed ones included (kept for 90 days)
-rxr resume <ID>   resume a session: refuse if it is already running somewhere else;
-                  otherwise go back to its launch directory and run the agent's own resume command
+rxr resume <ID>   check whether the session is already running
+                  and run the agent's resume command in the launch directory if available
                   (claude --resume / codex resume / agy --resume / copilot --resume= / pi --session / opencode -s)
 rxr config        list the settings: value, and whether it comes from the config file or is the default
 rxr config get KEY | set KEY VALUE | unset KEY
@@ -193,7 +194,7 @@ rxr -h            show this help
 rxr -V            print the version
 ```
 
-- `rxr resume` accepts an ID prefix of 8 or more characters if it matches only one recorded session. Lists show 8 characters of an ID (12 of opencode's, which start with `ses_` and the time). Given a full ID that rxr never recorded, it looks in the session stores of Claude Code, Codex, Antigravity CLI, Copilot CLI, Pi and opencode.
+- `rxr resume` accepts a unique prefix of at least 8 characters. Lists and restart banners normally show 8 characters (12 for opencode). When different session IDs share a short ID across any panes, rxr shows the full IDs even in a single pane. For an unrecorded full ID, rxr searches the supported agents' session stores.
 - The agent runs in its launch directory; your shell's current directory does not change. A Claude Code session moved with `/cd` resumes in the directory it is in now, read from Claude Code's own transcript of the session. If the directory is gone, rxr says so and uses the current directory.
 - The pre-filled line (and the history line) is `rxr resume <ID>  # <native command>` only when zsh's `interactivecomments` option is set. Without it, zsh would take the comment as part of the command, so the line is just `rxr resume <ID>`.
 - `Last recorded` shows the last time each agent's hook successfully wrote a session record. For Codex, check `/hooks` if it keeps showing `never`.
@@ -219,8 +220,8 @@ A key the file does not set, or sets to a value rxr doesn't know, has its defaul
 ## How it works
 
 - `rxr.zsh` adds a zsh `preexec` and `precmd` hook. Before a command runs, it is written to the pane's record as running; when the prompt comes back, its exit status is filled in.
-- The agent hooks (and Pi's extension and opencode's plugin) call `rxr-core hook <agent> <start|end>`, which tags the entry with the session ID, the agent's process and its launch directory. Only interactive sessions are recorded; sub-agents and non-interactive runs such as `claude -p` or `copilot -p` are skipped. A hook that gives up (a `ps` or `lsof` that takes over 3 seconds, say) records nothing and adds one line to `.hook-log` in the state directory: the time and the error's type, nothing about the session.
-- Each pane is identified by Rex's `REX_BLOCK`. Its record is one small file, `~/.local/state/rxr/<pane id>` (`$XDG_STATE_HOME/rxr`), with at most 10 entries. Only the newest 3 plain commands are kept, plus any still running. The shell and the hooks take turns writing it, through a lock file next to it (`.lock-<pane id>`); one that waits more than a second or two writes anyway.
+- Agent hooks call `rxr-core hook <agent> <start|end>` to record the session ID, process and launch directory for interactive sessions. Sub-agents and batch jobs are skipped. The core logs hook exceptions in `.hook-log` with the time and error type. Pi and opencode stop a hook process after 3 seconds and wait for it to exit before sending the next report.
+- Rex's `REX_BLOCK` identifies the pane. Its record in `~/.local/state/rxr/<pane id>` (`$XDG_STATE_HOME/rxr`) holds up to 10 entries, including the newest 3 plain commands and any still running. Ordinary shell and hook updates can proceed after a short lock timeout. A resume requires the lock.
 - On the first prompt of a new shell, if the shell that wrote the pane's last entry is gone, rxr treats it as a restart and prints the banner.
 - Once a day, `rxr-core gc` asks Rex which panes still exist. The record of a closed pane is deleted 90 days after rxr first sees it closed. If Rex can't be reached, nothing is deleted.
 
@@ -232,7 +233,7 @@ What an entry stores: start and last-update time, state, exit status, agent or `
 
 Rex can restore commands that agents report through signed OSC 7577 sequences. Rex's trust rules determine whether a command runs automatically. Claude Code reports through hooks installed by `rex skill setup`, Pi reports from 1.7.0 onward, and Codex CLI 0.177.4 reports eligible saved local sessions. rxr can use the reported PID and session ID to identify a pane even when Rex requires confirmation to run the command. rxr keeps per-pane history and prefills commands for you to run by pressing Enter.
 
-The two don't get in each other's way. Rex restores a pane by running the resume command in the pane's new shell: Rex 1.0 and later from a job scheduled in that shell, earlier versions through a wrapper shell (`rex-run`). rxr recognizes both, records the restored command, and shows no banner in that pane. If you run `rxr resume` on a session Rex has already restored, rxr sees it running and refuses.
+Rex 1.0 and later run restore commands as scheduled jobs in the new shell. Earlier versions use `rex-run`. rxr records both and suppresses its banner in that pane. If you interrupt a restored agent with Ctrl-C and type another command immediately, rxr records the interrupted command's exit status first.
 
 ## Uninstall
 
@@ -254,7 +255,8 @@ make uninstall        # or: python3 install.py uninstall
 Preview it with `python3 install.py uninstall --dry-run`.
 
 - It removes only what the installer added: the scripts, the `~/.zshrc` line, rxr's own hook handlers and opencode `plugin` entry, and rxr's own files (Copilot CLI's `hooks/rxr.json`, Pi's `extensions/rxr.ts`, opencode's `plugins/rxr/tui.ts`). A config file or directory the installer created and that is now empty is deleted.
-- It cleans the Copilot CLI, Pi and opencode directories the installer wrote to, even if `COPILOT_HOME`, `PI_CODING_AGENT_DIR` or `OPENCODE_CONFIG_DIR` have changed since. A `hooks/rxr.json`, `extensions/rxr.ts` or `plugins/rxr/tui.ts` that rxr did not write is left alone, with a note. An opencode `plugin` list that was there before install stays, even when it ends up empty.
+- Uninstall checks the current directories and those saved in the install manifest for Claude Code, zsh, Copilot CLI, Pi and opencode. After changing `CLAUDE_CONFIG_DIR` or `ZDOTDIR`, rerun `rxr setup` or `make install` in the new environment. For installs before 0.1.2, rxr can recover an old Claude or zsh directory from the manifest only if it created `settings.json` or `.zshrc` there. Check pre-existing files in unrecorded directories for leftover rxr entries.
+- An unreadable or invalid install manifest stops setup, installation and removal until repaired. Uninstall leaves files owned by others in place and reports them. It preserves a pre-existing opencode `plugin` list even if it ends up empty.
 - If a config file can't be cleaned (for example, it is not valid JSON), uninstall names it, keeps the copied files and exits with an error. Remove rxr's entries from it yourself and run uninstall again.
 - Your records and config backups stay in `~/.local/state/rxr/`, and uninstall prints where they are; delete that directory yourself if you want them gone.
 - Your settings file `~/.config/rxr/config` is never touched; uninstall says so.
