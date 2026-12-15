@@ -262,7 +262,7 @@ rxr() {
 _rxr_resume() {
   emulate -L zsh -o localtraps
   local out
-  # Ctrl-C while rxr-core waits (for Codex's app-server): it tidies up and exits 130, but
+  # Ctrl-C during the resume checks: rxr-core tidies up and exits 130, but
   # SIGINT would also abort this function with status 2; return its 130 instead
   trap 'return 130' INT
   out=$(RXR_SPID=$$ "$_rxr_bin" resume "$@") || return

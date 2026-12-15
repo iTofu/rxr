@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- When only Codex's shared app-server holds a session open, `rxr resume` skips the
+  previous wait of up to 90 seconds before calling `codex resume`. It still checks
+  for a live terminal or an independent process holding the session.
+- When several Codex terminals use the same directory, rxr records the session
+  only if the PID and session ID in Rex's OSC 7577 reports match exactly one pane.
+- With a full session ID, `rxr resume` normally scans pane records once. With a
+  short prefix, rxr resolves it first, then verifies under the session lock that
+  it still uniquely identifies the same session. rxr limits open-file checks to
+  the relevant agent and lets unrelated sessions resume concurrently.
+
 ## 0.1.1 - 2026-12-04
 
 - Fixed: after Rex 1.0 or later restored an agent session in a pane, rxr's banner and

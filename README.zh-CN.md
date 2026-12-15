@@ -80,7 +80,7 @@ $ rxr resume 3f2a9c1e-…  # claude --resume 3f2a9c1e-…
   会话后来已经在别的窗格接回过，就不再预填；agent 自己已经删掉的会话，不显示提示。
 - **重复的合成一行。** 同一个会话，或者同一目录下同一条命令，只占一行，后面用 `×N` 标次数。
 - **新的在下面。** 列表和终端一样，旧的在上、新的紧挨着提示符，第 1 条是最新的。时间是本地时间，精确到秒（`MM-DD HH:MM:SS`）。
-- **不会重复接回。** 会话已经在运行时，`rxr resume` 会拒绝，并告诉你它在哪里运行。有一个例外：Codex 界面（TUI）没了以后（比如 Rex 刚重启），Codex 共用的后台进程还会占着这个会话一分钟左右。这时 `rxr resume` 会等它放开，最多等 90 秒（Ctrl-C 取消），然后接回。等完还占着的话，这个会话可能在别处的 Codex 里开着，`rxr resume` 会拒绝。两个 shell 同时接回同一个会话，只有一个会接回，另一个拒绝。被拒绝或取消的接回不留记录，所以窗格下次的提示照样会提供这个会话。Copilot CLI、Pi、opencode 的这项检查只靠 rxr 自己的记录：在 Rex 以外的终端里、或者在 rxr 没记到的进程里开着的会话，还是可能被再接回一次。
+- **避免重复接回。** `rxr resume` 发现已有终端在运行该会话时会拒绝，并说明位置。两个 shell 同时接回同一会话，只有一个能成功。拒绝或取消时会撤销本次记录。Codex 的共享后台进程在终端断开后仍可能保留会话，此时 rxr 直接调用 `codex resume`，由 Codex 处理重连。rxr 能识别已经记录的终端、显式按 ID 接回的 Codex 终端和独立持有会话的进程。仅通过共享后台连接、又缺少终端记录的客户端可能无法识别。Copilot CLI、Pi 和 opencode 的检查只依赖 rxr 自己的记录。
 - **手敲的接回也算。** 在提示符下直接敲的 `claude -r` / `--resume <ID>`、`codex resume <ID>`、`agy -r` / `--resume` / `--conversation <ID>`、`copilot -r` / `--resume <ID>`、`pi --session <ID>`、`opencode -s` / `--session <ID>` 会被马上认作对应的会话，agent 还没报上来也一样：别的窗格里的 `rxr resume` 会当场拒绝。
 - **tmux、screen 里不管。** 从 Rex 窗格里启动的 tmux 或 screen 会继承这个窗格的 ID，用在它们自己的窗格上是错的，所以 rxr 在里面什么都不记，也什么都不显示。
 - **语言。** 默认英文；`LC_ALL`、`LC_MESSAGES`、`LANG` 里第一个非空的以 `zh` 开头时用中文。用 `rxr config set lang en` 或 `zh` 可以无视系统语言直接指定（见[设置](#设置)），重启提示、`rxr` 和安装脚本都照这个来。设了 `NO_COLOR` 或 stderr 不是终端时不输出颜色。
@@ -107,7 +107,9 @@ $ rxr resume 3f2a9c1e-…  # claude --resume 3f2a9c1e-…
 
 Codex 在你批准之前不会执行新加的 hook：装完后打开 Codex，运行 `/hooks`，批准 rxr 的条目。每次安装脚本改动了 Codex 的 hook，都会提醒你这一步。
 
-已知限制：Codex 在一个共用的后台进程里跑会话，rxr 只能通过正在运行的 Codex 界面（TUI）找到所在的窗格：在终端上运行、并且在会话所在目录开会话的那个界面（`codex exec` 这类非交互运行不算）。界面的目录是它的 `-C` / `--cd` 目录，没有就是它的工作目录。即使只开着一个界面，目录也要对得上，因为从 ChatGPT 远程发起的会话也跑在这个后台进程里。没有界面对得上，或者不止一个对得上（两个界面在同一个目录），rxr 分不清会话属于哪个窗格，就不记它。用 `--worktree` 启动的界面永远对不上，因为 rxr 不知道它的目录。在提示符下直接敲的 `codex resume <ID>` 仍然会按命令行记下来。
+Codex 使用共享后台进程时，rxr 按会话目录查找交互式终端。目录取自 `-C` / `--cd`，默认用进程的工作目录。`codex exec` 等非交互运行会被排除。多个终端在同一目录时，rxr 在后台向对应的 Rex 窗格查询 `program_resume_records`，用 Codex 通过 OSC 7577 上报的进程号和会话 ID 核对归属。上报可能晚于启动 hook，rxr 会短暂重试。只在能唯一确认时记录，恢复命令仍由 rxr 根据 ID 生成。
+
+旧版 Codex 或 Rex 可能缺少这项上报。`--worktree` 启动的共享终端也可能无法按目录定位。若列表里只有普通命令，可以在原目录执行 `rxr resume <完整会话 ID>`。直接敲的 `codex resume <ID>` 也能从命令行识别。
 
 Copilot CLI、Pi、opencode：
 
@@ -194,7 +196,7 @@ rxr -V            显示版本号
 - `rxr resume` 的 ID 可以只写开头 8 位或更多，前提是在记录里只对应一个会话。列表里显示 ID 的前 8 位（opencode 的 ID 以 `ses_` 和时间开头，显示前 12 位）。如果给的是完整 ID、而 rxr 没记过它，会去 Claude Code、Codex、Antigravity CLI、Copilot CLI、Pi、opencode 各自的会话存储里找。
 - agent 在启动时的目录里运行，你当前 shell 的目录不变。用 `/cd` 换过目录的 Claude Code 会话，会在它现在所在的目录接回，这个目录从 Claude Code 自己的会话记录里读。目录已经不存在时，rxr 会说明，并改在当前目录接回。
 - 预填的那一行（以及写进历史的那一行）只有在 zsh 开了 `interactivecomments` 选项时才是 `rxr resume <ID>  # <原生命令>`。没开的话，zsh 会把注释当成命令的一部分，所以只填 `rxr resume <ID>`。
-- 列表下方的「各家最后记录」是每个 agent 的 hook 最后一次触发的时间。显示「无记录」说明 hook 还没跑过；Codex 的话先去 `/hooks` 看看。
+- 列表下方的「各家最后记录」显示各个 agent 的 hook 最近一次成功写入会话记录的时间。Codex 长期显示「无记录」时，可在 `/hooks` 中检查授权。
 - 退出码：没东西可列、没东西可预填时是 0；参数不对（没有这一条、ID 前缀对应多个会话、没有这个设置）是 2；接不回（没有会话 ID、找不到、已经在运行），或者 `rxr config set` / `unset` 写不进配置文件，是 1；`rxr resume` 被 Ctrl-C 取消是 130。
 
 ## 设置
@@ -228,7 +230,7 @@ rxr config unset lang      # 恢复默认
 
 ## 和 Rex 自带的恢复一起用
 
-Agent 用带签名的 OSC 7577 转义序列告诉 Rex 怎么接回自己时，Rex 会自己恢复它，用那条接回命令重新启动。目前 Claude Code 通过 `rex skill setup` 装的 hook 上报，Pi 从 1.7.0 起自己上报；Codex、Antigravity CLI、Copilot CLI、opencode 都不上报。rxr 负责兜底其余部分：不上报的 agent（rxr 按会话 ID 接回）、普通命令，以及自带恢复没接回来的会话。和 Rex 的恢复不同，rxr 从不替你执行命令，只把它预填到命令行，并且按窗格保留历史记录。
+Rex 可以根据 agent 通过带签名的 OSC 7577 上报的命令恢复窗格，是否自动执行取决于 Rex 的信任规则。Claude Code 通过 `rex skill setup` 安装的 hook 上报，Pi 从 1.7.0 起支持上报，Codex CLI 0.177.4 也会在满足条件时为已保存的本地会话上报。即使 Rex 需要你确认恢复命令，rxr 仍能用上报的进程号和会话 ID 匹配窗格。rxr 为各窗格保留历史，在需要手动接回时预填命令，由你按回车执行。
 
 两者互不干扰。Rex 恢复窗格时，在窗格的新 shell 里运行恢复命令：Rex 1.0 及以后由这个 shell 里排定的任务运行，更早的版本通过一个包装 shell（`rex-run`）运行。rxr 两种都认得，会记下被恢复的命令，并且不在那个窗格显示提示。如果对 Rex 已经恢复的会话运行 `rxr resume`，rxr 会发现它在运行并拒绝。
 

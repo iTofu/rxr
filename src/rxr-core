@@ -50,6 +50,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+import zlib
 
 VERSION = '0.1.1'
 HOME = os.path.expanduser('~')
@@ -67,7 +68,6 @@ CLOSED = os.path.join(STATE, '.closed')
 # a record file's name: the pane's Rex block id (a UUID) without "block:" (rxr.zsh checks the same)
 PANE_RE = re.compile(r'[0-9A-Za-z][0-9A-Za-z_-]*')
 MAX = 10
-WAIT = 90  # seconds `rxr resume` waits for Codex's app-server to let go of a session
 LOCK_WAIT = 2  # seconds to wait for a pane's lock before going on without it
 KEEP_CLOSED = 90 * 86400
 # n = how many times this pane ran it (merged rows, see merge()); it is the last column,
@@ -249,13 +249,8 @@ MSG = {
     'resume.running': ('✗ This session is already running; not resuming it twice.',
                        '✗ 这个会话已经在运行，没有重复接回。'),
     'resume.where': ('  It is running in: %s', '  原窗格是：%s'),
-    'resume.held': ('✗ After %d s a Codex background process still holds this session: it may be open in '
-                    'Codex somewhere else (another terminal or the app). Not resuming it twice.',
-                    '✗ 等了 %d 秒，Codex 后台进程还占着这个会话：可能别处（另一个终端或 Codex 应用）正开着它。'
-                    '没有重复接回。'),
-    'resume.wait': ('rxr: a Codex background process still holds this session (it probably just exited); '
-                    'waiting up to %d s for it to let go. Ctrl-C to cancel.',
-                    'rxr：Codex 后台进程还占着这个会话（多半刚退出），最多等 %d 秒让它放开；Ctrl-C 取消。'),
+    'resume.lock': ('rxr: could not lock the session for resume. Try again.',
+                    'rxr：无法锁定要接回的会话，请重试。'),
     'resume.cancel': ('rxr: cancelled; nothing resumed.', 'rxr：已取消，没有接回。'),
     'resume.dir_gone': ('rxr: the launch directory no longer exists; resuming in the current directory: %s',
                         'rxr：启动目录已不存在，在当前目录接回：%s'),
@@ -371,19 +366,19 @@ def lock_file(path):
 
 
 @contextlib.contextmanager
-def locked(path, wait=None):
-    """Hold the lock file path (a POSIX lock, the kind rxr.zsh's `zsystem flock` takes) for a
-    load, change and save, so that two writers never undo each other's change. After wait
-    seconds, or when the lock can't be had at all, go on without it: a lost update beats a
-    hook that hangs the agent."""
+def locked(path, wait=None, byte=None):
+    """Take a POSIX lock compatible with zsh's zsystem flock. Pane updates are best
+    effort after the timeout. A resume must check the result before claiming a session."""
     fd = None
+    acquired = False
     try:
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
         end = time.monotonic() + (LOCK_WAIT if wait is None else wait)
         while True:
             try:
-                fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 0 if byte is None else 1, byte or 0)
+                acquired = True
                 break
             except OSError:
                 if time.monotonic() >= end:
@@ -392,7 +387,7 @@ def locked(path, wait=None):
     except OSError:
         pass
     try:
-        yield
+        yield acquired
     finally:
         if fd is not None:
             os.close(fd)  # releases the lock
@@ -629,15 +624,39 @@ CODEX_VALUE_OPTS = frozenset((
     '--ask-for-approval', '-C', '--cd', '--add-dir'))
 
 
-def codex_subcommand(words):
-    """The first word of a codex argv that is neither an option nor an option's value:
-    a subcommand or the prompt. '' when there is none."""
+def codex_positionals(words, cwd=None):
+    """The subcommand (or prompt) and its arguments, skipping option values."""
     i = 1
     while i < len(words) and words[i] != '--':
-        if not words[i].startswith('-'):
-            return words[i]
-        i += 2 if words[i] in CODEX_VALUE_OPTS else 1
-    return ''
+        word = words[i]
+        i += 1
+        if not word.startswith('-'):
+            yield word
+        elif cwd is not None and (word == '--cd' or word.startswith(('-C', '--cd='))):
+            i = codex_cd_end(words, i, word, cwd)
+        elif word in CODEX_VALUE_OPTS:
+            i += 1
+
+
+def codex_cd_end(words, i, option, cwd):
+    """ps flattens argv. Only consume extra words if they complete a real directory."""
+    if option in ('-C', '--cd'):
+        if i == len(words):
+            return i
+        path = words[i]
+        i += 1
+    else:
+        path = option[5:] if option.startswith('--cd=') else option[2:].removeprefix('=')
+    if not os.path.isabs(path) and not cwd:
+        return i
+    if cwd:
+        path = os.path.join(cwd, path)
+    for end in range(i + 1, len(words)):
+        word = words[end]
+        if word == 'resume' or word.startswith('-') or UUID_RE.fullmatch(word):
+            if os.path.isdir(' '.join([path, *words[i:end]])):
+                return end
+    return i
 
 
 def codex_dir(words, cwd):
@@ -658,25 +677,27 @@ def codex_dir(words, cwd):
     return os.path.realpath(os.path.join(cwd, cd)) if cwd else None
 
 
-def codex_tuis(pids):
-    """{pid: argv words} of those codex CLIs that run the TUI on a terminal. None at all
-    while one of them is a `codex exec --remote`: as of rust-v0.172.0 that is the only way
-    an exec session runs in the shared app-server (exec is otherwise in-process, its hooks
-    below it), and from there it looks like any TUI's. The argv can hold a prompt: it
-    stays in this process, never printed or stored."""
+def codex_processes(pids):
+    """(pid, has terminal, argv words). The argv may hold a prompt: never print or store it."""
     if not pids:
-        return {}
+        return
     out = subprocess.run(['ps', '-o', 'pid=,tty=,args=', '-p', ','.join(map(str, pids))],
                          capture_output=True, text=True, timeout=3).stdout
-    tuis = {}
     for line in out.splitlines():
         f = line.split(None, 2)
-        words = f[2].split() if len(f) == 3 else []
-        sub = codex_subcommand(words)
+        if len(f) == 3:
+            yield int_(f[0]), f[1] not in ('?', '??', '-'), f[2].split()
+
+
+def codex_tuis(pids):
+    """A shared server's hook cannot distinguish a remote exec from a TUI."""
+    tuis = {}
+    for pid, tty, words in codex_processes(pids):
+        sub = next(codex_positionals(words), '')
         if sub in ('exec', 'e') and any(w == '--remote' or w.startswith('--remote=') for w in words):
             return {}
-        if words and f[1] not in ('?', '??', '-') and sub not in CODEX_BATCH:
-            tuis[int_(f[0])] = words
+        if tty and sub not in CODEX_BATCH:
+            tuis[pid] = words
     return tuis
 
 
@@ -710,16 +731,24 @@ def alive(pid):
         return False
 
 
-def lsof_pids(paths):
+def lsof_pids(program, paths):
     paths = [p for p in paths if os.path.exists(p)]
     if not paths:
         return []
     try:
-        out = subprocess.run(['lsof', '-t', '--'] + paths, capture_output=True,
+        # -a intersects the program and file selectors. Without it lsof returns their union.
+        out = subprocess.run(['lsof', '-nP', '-Fpa', '-a', '-c', program, '--'] + paths, capture_output=True,
                              text=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         return []
-    return sorted({int(x) for x in out.split() if x.isdigit()})
+    # Codex readers can be browsing history. For agy the file itself signals presence.
+    pids, pid = set(), 0
+    for field in out.splitlines():
+        if field.startswith('p'):
+            pid = int_(field[1:])
+        elif pid and field.startswith('a') and (program != 'codex' or field != 'ar'):
+            pids.add(pid)
+    return sorted(pids)
 
 
 def read_fields(path, keys):
@@ -851,57 +880,130 @@ def copilot_tui(pid):
 
 def codex_hook(event, sid, cwd, data):
     """Codex runs its sessions, and their hooks, in a shared app-server that outlives the
-    TUI that started it, so neither the hook's REX_BLOCK nor its ancestry says which pane
-    the session is in. Work from the TUI instead (codex_tui); the pane is the one whose
-    record names a shell above that TUI."""
+    TUI that started it. Find the shell above the TUI, ignoring the daemon's REX_BLOCK."""
     if event == 'end':
         hits = [(int_(e['t0']), b) for b, es in all_panes() for e in es
                 if e['kind'] == 'codex' and e['sid'] == sid]
         if hits:  # the id is exact; no need to know where the TUI was
             record_end(pane_file(max(hits)[1]), 'codex', sid, data, '-')
         return
-    found = codex_pane(codex_tui(cwd))
-    if found:
-        block, tui, shell = found
-        record_start(pane_file(block), 'codex', sid, tui, shell, cwd, '-')
+    started = time.time_ns()
+    tuis = codex_candidates(cwd)
+    if len(tuis) > 1:
+        # The first turn can materialize the rollout only after SessionStart returns.
+        # Let the TUI publish its resume record without blocking that turn.
+        subprocess.Popen([sys.executable, '-IB', __file__, 'codex-match', sid, *map(str, tuis)],
+                         env=dict(os.environ, RXR_CODEX_START_NS=str(started)),
+                         cwd=cwd, start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif tuis:
+        for block, tui, shell in codex_panes(tuis):
+            record_start(pane_file(block), 'codex', sid, tui, shell, cwd, '-')
 
 
-def codex_tui(cwd):
-    """The pid of the codex TUI this session runs in, or None when unsure. A codex above
-    the hook ran it (embedded); else, from the daemon, the only TUI that starts its
-    sessions in the session's directory (codex_dir). Even a single TUI must match: as of
-    Codex 0.172 remote-control sessions (started from ChatGPT) run in the same daemon with
-    no local process at all. Missing a session beats giving it the wrong pane."""
-    for pid, base, path in ancestors(os.getppid()):
-        if base != 'codex':
-            continue
-        role = codex_role(path)
-        if role == 'daemon':
-            break  # the shared app-server: any TUI may own the session
-        return pid if role == 'cli' and codex_tuis([pid]) else None  # the app, codex exec, ...
-    tuis = codex_tuis(codex_clis())
+def codex_candidates(cwd, pids=None):
+    """An embedded TUI owns its hook. A daemon also serves remote sessions, so
+    even a single local TUI must match the session directory."""
+    if pids is None:
+        for pid, base, path in ancestors(os.getppid()):
+            if base != 'codex':
+                continue
+            role = codex_role(path)
+            if role == 'daemon':
+                break  # the shared app-server: any TUI may own the session
+            return [pid] if role == 'cli' and codex_tuis([pid]) else []
+        pids = codex_clis()
+    tuis = codex_tuis(pids)
     if not tuis or not cwd:
-        return None
+        return []
     here = cwds(list(tuis))
-    hits = [p for p, w in tuis.items() if codex_dir(w, here.get(p)) == os.path.realpath(cwd)]
-    return hits[0] if len(hits) == 1 else None
+    cwd = os.path.realpath(cwd)
+    return [p for p, w in tuis.items() if codex_dir(w, here.get(p)) == cwd]
 
 
-def codex_pane(tui):
-    """(block, TUI pid, shell pid): the pane whose record names a shell above the TUI."""
-    if not tui:
-        return None
+def codex_panes(tuis, panes=None):
+    """(block, TUI pid, shell pid) for each TUI under a recorded Rex shell."""
     owner = {}  # shell pid -> (newest entry time, block), from entries rxr.zsh wrote
-    for b, es in all_panes():
+    for b, es in all_panes() if panes is None else panes:
         for e in es:
             if shell_owned(e) and int_(e['t0']) > owner.get(e['spid'], (0, None))[0]:
                 owner[e['spid']] = (int_(e['t0']), b)
-    for pid, comm, _ in ancestors(tui)[1:]:
-        if str(pid) in owner:
-            return owner[str(pid)][1], tui, pid
-        if agent_of(comm):
-            return None  # this codex was started from inside another agent
-    return None  # not under a recorded Rex shell (other terminal, shell without rxr, hidden command)
+    for tui in tuis:
+        chain = ancestors(tui)
+        if not chain or chain[0][1] != 'codex' or codex_role(chain[0][2]) != 'cli':
+            continue  # the PID may have been reused while waiting for Rex
+        for pid, comm, _ in chain[1:]:
+            if str(pid) in owner:
+                yield owner[str(pid)][1], tui, pid
+                break
+            if agent_of(comm):
+                break  # this codex was started from inside another agent
+
+
+def codex_reported(block, tui, sid):
+    """Compare the PID and ID from an OSC 7577 report. Never log or run its command."""
+    try:
+        out = subprocess.run(REX + ['block', 'call', '-s', block, '-b', block, 'program_resume_records'],
+                             capture_output=True, timeout=1)
+        if out.returncode:
+            return False
+        data = json.loads(out.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False  # one unavailable pane must not stop the other probes
+    if not isinstance(data, dict) or not isinstance(data.get('records'), list):
+        return False
+    for item in data['records']:
+        if not isinstance(item, dict) or item.get('chosen') is not True:
+            continue
+        if item.get('program') != 'codex' or item.get('source'):
+            continue
+        owner = item.get('owner')
+        if not isinstance(owner, dict) or owner.get('pid') != tui or owner.get('name') != 'codex':
+            continue
+        cmd = item.get('command')
+        if (isinstance(cmd, list) and len(cmd) >= 3 and isinstance(cmd[0], str)
+                and os.path.basename(cmd[0]) == 'codex' and cmd[1:3] == ['resume', sid]):
+            return True
+    return False
+
+
+def codex_match(sid, tuis):
+    """Reconcile just the original candidates. Skip missing or conflicting reports."""
+    started = int_(os.environ.get('RXR_CODEX_START_NS'), time.time_ns())
+    cwd = os.getcwd()
+    if sys.platform == 'darwin':
+        # The shared app-server may have started outside Rex, with a shorter PATH.
+        os.environ['PATH'] += ':/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS'
+    # Snapshot once. A pane already rewritten since SessionStart is too late to identify.
+    records = dict(all_panes())
+    panes = []
+    for block, tui, shell in codex_panes(tuis, records.items()):
+        with contextlib.suppress(OSError):
+            if os.stat(pane_file(block)).st_mtime_ns <= started:
+                panes.append((block, tui, shell))
+    if not panes:
+        return
+    deadline = time.monotonic() + 10
+    for delay in (0, 0.2, 0.5, 1, 2, 4):
+        time.sleep(delay)
+        hits = []
+        for block, tui, shell in panes:
+            if time.monotonic() >= deadline:
+                return
+            if codex_reported(block, tui, sid):
+                hits.append((block, tui, shell))
+        # A report or its TUI can change while querying other panes. Validate hits together.
+        pids = [tui for block, tui, _ in hits if alive(tui) and codex_reported(block, tui, sid)]
+        current = codex_candidates(cwd, pids)
+        if not current:
+            continue
+        matches = set(hits).intersection(codex_panes(current, records.items()))
+        if len(matches) > 1:
+            return
+        if matches:
+            block, tui, shell = matches.pop()
+            record_start(pane_file(block), 'codex', sid, tui, shell, cwd, '-', expected_rows=records[block])
+            return
 
 
 def record_end(path, agent, sid, data, lcwd):
@@ -929,10 +1031,17 @@ def _record_end(path, agent, sid, data, lcwd):
     save(path, entries)
 
 
-def record_start(path, agent, sid, apid, spid, cwd, lcwd):
+def record_start(path, agent, sid, apid, spid, cwd, lcwd, expected_rows=None):
     """The pane's row of the agent process apid now carries session sid. The same process
     starting another session (/clear, /new, /resume, ...) moves its row to the new id."""
-    with locked(lock_file(path)):
+    with locked(lock_file(path)) as acquired:
+        if expected_rows is not None:
+            # Compare the shell's commands under the write lock, ignoring history timestamps.
+            def commands(rows):
+                return [(e['key'], e['state'], e['apid'], e['sid']) for e in rows if e['spid'] == str(spid)]
+
+            if not acquired or not alive(apid) or commands(load(path)) != commands(expected_rows):
+                return
         if not _record_start(path, agent, sid, apid, spid, cwd, lcwd):
             return
     seen = os.path.join(STATE, '.seen-' + agent)
@@ -1499,10 +1608,10 @@ def show_all():
     return 0
 
 
-def find_session(arg):
+def find_session(arg, panes):
     """(kind, sid, newest entry, its block) for a full id or unique prefix."""
     hits = {}
-    for b, es in all_panes():
+    for b, es in panes:
         for e in es:
             if has_id(e) and (e['sid'] == arg or (len(arg) >= 8 and e['sid'].startswith(arg))):
                 k = (e['kind'], e['sid'])
@@ -1521,8 +1630,9 @@ def find_session(arg):
     return None, None, None, None
 
 
-def running(kind, sid):
+def running(kind, sid, panes=None):
     pids = set()
+    resumed = set()
     if kind == 'claude':
         for p in glob.glob(os.path.join(CLAUDE, 'sessions', '*.json')):
             sj = read_fields(p, ('sessionId', 'pid'))
@@ -1531,15 +1641,21 @@ def running(kind, sid):
                 if pr and agent_of(pr[1]) == 'claude':
                     pids.add(int(sj['pid']))
     elif kind == 'codex':
-        # Every holder counts, the CLI's shared app-server included: it keeps a session
-        # loaded for about a minute after its TUI quits (resume() waits that out), but it
-        # also serves TUIs we never recorded (a manual `codex resume` elsewhere).
-        pids.update(lsof_pids(codex_files(sid)))
+        # A shared app-server caches disconnected sessions. Native resume can rejoin
+        # them immediately. An independent writer or another live TUI still counts.
+        holders = lsof_pids(kind, codex_files(sid))
+        pids.update(p for p in holders if not is_codex_daemon(p))
+        if holders and not pids:
+            resumed.update(codex_resuming(sid))
     elif kind == 'agy':
-        pids.update(lsof_pids([os.path.join(AGY, 'presence', sid + '.lock')]))
+        pids.update(lsof_pids(kind, [os.path.join(AGY, 'presence', sid + '.lock')]))
     me = os.environ.get('RXR_SPID', '')
-    for _, es in all_panes():  # backstop: what we recorded ourselves
+    for _, es in all_panes() if panes is None else panes:
         for e in es:
+            # A TUI's original argv is stale after /new or /resume. Its hook knows
+            # which ID is on screen now.
+            if resumed and e['kind'] == 'codex' and e['state'] == 'run' and e['sid'] != sid:
+                resumed.discard(int_(e['apid']))
             if e['kind'] != kind or e['sid'] != sid:
                 continue
             if e['state'] in ('run', 'unk') and alive(e['apid']):  # a live agent process
@@ -1548,10 +1664,9 @@ def running(kind, sid):
                     pids.add(int(e['apid']))
             elif (shell_owned(e) and e['state'] == 'run' and e['apid'] == '-' and e['spid'] != me
                   and alive(e['spid'])):
-                # another live shell's `rxr resume` (claimed) or typed resume of it whose agent
-                # has not reported yet: Codex's for one, until the app-server lets go
+                # Another shell has claimed the session before its agent could report.
                 pids.add(int(e['spid']))
-    return sorted(pids)
+    return sorted(pids | resumed)
 
 
 def is_codex_daemon(pid):
@@ -1559,19 +1674,34 @@ def is_codex_daemon(pid):
     return bool(pr) and codex_role(pr[2]) == 'daemon'
 
 
-def daemon_only(pids):
-    """Only Codex's shared app-server holds the session: what it does for about a minute
-    after the TUI quits, which is exactly when a restored pane resumes it."""
-    return bool(pids) and all(is_codex_daemon(p) for p in pids)
+def codex_resuming(sid):
+    """An explicit resume in a terminal outside rxr can share the same daemon."""
+    matches, ambiguous = [], {}
+    try:
+        for pid, tty, words in codex_processes(codex_clis()):
+            if not tty or 'resume' not in words or sid not in words:
+                continue
+            args = codex_positionals(words)
+            if next(args, None) == 'resume' and next(args, None) == sid:
+                matches.append(pid)
+            elif any(w == '--cd' or w.startswith(('-C', '--cd=')) for w in words):
+                ambiguous[pid] = words
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if ambiguous:
+        here = {}
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            here = cwds(list(ambiguous))
+        for pid, words in ambiguous.items():
+            args = codex_positionals(words, here.get(pid, ''))
+            if next(args, None) == 'resume' and next(args, None) == sid:
+                matches.append(pid)
+    return matches
 
 
 def refuse(pids):
-    others = [p for p in pids if not is_codex_daemon(p)]
-    if not others:  # only after the wait
-        err(c(RED, t('resume.held', WAIT)))
-        return
     err(c(RED, t('resume.running')))
-    for pid in others:
+    for pid in pids:
         err(c(GRAY, t('resume.where', where(pid))))
 
 
@@ -1616,32 +1746,42 @@ def resume(args):
     return rc
 
 
+def resume_lookup_error(arg, kind):
+    if kind == 'ambiguous':
+        err(t('resume.ambiguous', arg))
+        return 2
+    err(t('resume.not_found', arg))
+    return 1
+
+
 def _resume(args):
     if not args:
         err(t('resume.usage'))
         return 2
-    kind, sid, e, _ = find_session(args[0])
-    if kind == 'ambiguous':
-        err(t('resume.ambiguous', args[0]))
-        return 2
-    if not kind:
-        err(t('resume.not_found', args[0]))
-        return 1
-    end = None
-    while True:
-        # Check and claim under one lock: two shells resuming the same session at once (both
-        # waiting for Codex's app-server, say) must not both go; the second sees the claim.
-        with locked(os.path.join(STATE, '.lock-resume'), wait=15):
-            pids = running(kind, sid)
-            if not daemon_only(pids) or (end is not None and time.monotonic() >= end):
-                if pids:
-                    refuse(pids)
-                    return 1
-                return go(kind, sid, e)
-        if end is None:  # only Codex's app-server holds it: wait for it to let go
-            err(c(GRAY, t('resume.wait', WAIT)))
-            end = time.monotonic() + WAIT
-        time.sleep(1)
+    arg = args[0]
+    target = arg
+    if not ID_RE.fullmatch(arg):
+        kind, target, _, _ = find_session(arg, all_panes())
+        if not target:
+            return resume_lookup_error(arg, kind)
+    # Lock the full ID. Older versions lock the whole file and still conflict.
+    byte = zlib.crc32(os.fsencode(target))
+    with locked(os.path.join(STATE, '.lock-resume'), wait=15, byte=byte) as acquired:
+        if not acquired:
+            err(t('resume.lock'))
+            return 1
+        panes = list(all_panes())
+        kind, sid, e, _ = find_session(arg, panes)
+        if not sid:
+            return resume_lookup_error(arg, kind)
+        if sid != target:  # The prefix now points to a session we didn't lock.
+            err(t('resume.lock'))
+            return 1
+        pids = running(kind, sid, panes)
+        if not pids:
+            return go(kind, sid, e)
+    refuse(pids)
+    return 1
 
 
 def go(kind, sid, e):
@@ -1844,6 +1984,12 @@ def main(argv):
     cmd, args = (argv[0], argv[1:]) if argv else ('help', [])
     if cmd == 'hook' and len(args) == 2:
         return hook(*args)
+    if cmd == 'codex-match' and len(args) >= 3 and UUID_RE.fullmatch(args[0]):
+        try:
+            codex_match(args[0], [int(pid) for pid in args[1:]])
+        except Exception as exc:
+            note('hook codex match: %s' % type(exc).__name__)
+        return 0
     if cmd == 'boot':
         return boot()
     if cmd == 'ui':

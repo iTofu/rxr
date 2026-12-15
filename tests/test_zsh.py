@@ -9,7 +9,7 @@ import sys
 import time
 import unittest
 
-from helpers import ANSI, BLOCK_A, DEAD, SID_A, SID_C, Sandbox, load_core, row, stand_in
+from helpers import ANSI, BLOCK_A, DEAD, SID_A, SID_C, Sandbox, load_core, row
 
 OC = 'ses_0123456789abABCDEFGHIJKLMN'  # an opencode session id
 
@@ -236,33 +236,29 @@ done
         self.assertEqual(self.sb.read_rows()[0][3], 'exit', 'written without the lock after a second')
 
     def test_ctrl_c_in_rxr_resume_leaves_130(self):
-        """A real SIGINT to the shell's process group while rxr-core waits for a (stand-in)
-        Codex app-server: the shell sees $? = 130, as the README says, not zsh's 2."""
-        proj = os.path.join(self.sb.root, 'proj')
-        os.makedirs(proj)
-        self.sb.write_records([row('h%d.1' % DEAD, 100, kind='codex', sid=SID_C, state='run', apid=DEAD, cwd=proj)])
-        day = os.path.join(self.sb.home, '.codex', 'sessions', '2026', '11', '28')
-        os.makedirs(day)
-        rollout = os.path.join(day, 'rollout-2026-11-28T10-00-00-%s.jsonl' % SID_C)
-        open(rollout, 'w').close()
-        daemon_dir = os.path.join(self.sb.home, '.codex', 'app-server-daemon')
-        os.makedirs(daemon_dir)
-        daemon_argv = stand_in(os.path.join(daemon_dir, 'codex'))
+        """Ctrl-C during the holder check returns 130 through the shell function."""
+        self.sb.write_records([row('h%d.1' % DEAD, 100, kind='codex', sid=SID_C, state='exit')])
+        locks = os.path.join(self.sb.home, '.codex', 'thread-writer-locks')
+        os.makedirs(locks)
+        open(os.path.join(locks, SID_C + '.lock'), 'w').close()
+        self.sb.fake('lsof', '#!/bin/zsh -f\nzmodload zsh/zselect\n: > "$HOME/checking"\nzselect -t 1500\n')
         script = ('source "$RXR_ZSH"; rxr resume %s; print -r -- "rc=$?"; rxr resume deadbeef-none; '
                   'print -r -- "rc=$?"' % SID_C)
         env = dict(self.sb.env, REX_BLOCK=BLOCK_A, RXR_ZSH=self.sb.zsh_src)
-        with open(rollout) as held:
-            daemon = subprocess.Popen(daemon_argv, stdin=held)
+        p = subprocess.Popen(['/bin/zsh', '-fic', script], env=env, cwd=self.sb.home, text=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             start_new_session=True)
         try:
-            p = subprocess.Popen(['/bin/zsh', '-fic', script], env=env, cwd=self.sb.home, text=True,
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 start_new_session=True)
-            self.assertIn('waiting up to 90 s', p.stderr.readline())
-            os.killpg(p.pid, signal.SIGINT)  # what Ctrl-C at the terminal does
+            deadline = time.monotonic() + 5
+            while not os.path.exists(os.path.join(self.sb.home, 'checking')):
+                self.assertLess(time.monotonic(), deadline, 'did not reach the holder check')
+                time.sleep(0.02)
+            os.killpg(p.pid, signal.SIGINT)
             out, err = p.communicate(timeout=20)
         finally:
-            daemon.kill()
-            daemon.wait()
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.wait()
         self.assertEqual(out.splitlines(), ['rc=130', 'rc=1'], err)
         self.assertIn('cancelled; nothing resumed', err)
         self.assertNotIn('Traceback', err)
@@ -603,6 +599,42 @@ class Rex10Restore(unittest.TestCase):
         self.t.type('\x15exit\r')
         self.t.close()
         return ANSI.sub('', self.t.out.decode(errors='replace'))
+
+    def test_enter_resumes_codex_with_only_the_shared_daemon(self):
+        proj = os.path.join(self.sb.home, 'my project')
+        os.mkdir(proj)
+        self.sb.write_records([row('h%d.1' % DEAD, int(time.time()) - 60, kind='codex', sid=SID_C,
+                                   state='run', apid=DEAD, cwd=proj, cmd='codex')])
+        locks = os.path.join(self.sb.home, '.codex', 'thread-writer-locks')
+        os.makedirs(locks)
+        open(os.path.join(locks, SID_C + '.lock'), 'w').close()
+        self.sb.fake('lsof', r'''#!/bin/sh
+case " $* " in
+  *" -Fpa "*) printf 'p800\nf3\nau\n' ;;
+  *" -t "*) echo 800 ;;
+esac
+''')
+        self.sb.fake('ps', '''#!/bin/sh
+daemon="$HOME/.codex/app-server-daemon/codex"
+case "$*" in
+  "-o ppid=,comm= -p 800") echo holder >> "$HOME/calls"; echo "1 $daemon" ;;
+  -A*) echo "800 $daemon" ;;
+esac
+''')
+        self.sb.fake('codex', '#!/bin/sh\nprintf "%s\\n" "$PWD" "$@" >> "$HOME/calls"\n')
+        with open(os.path.join(self.sb.home, '.zshenv'), 'w') as f:
+            f.write('unsetopt global_rcs\n')
+        t = self.term()
+        t.expect('READY> ')
+        t.type('\x07')
+        self.assertEqual(self.wait_for('buf'), 'rxr resume %s\n' % SID_C, t.out)
+        self.assertFalse(os.path.exists(os.path.join(self.sb.home, 'calls')))
+        start = len(t.out)
+        t.type('\r')
+        t.expect('READY> ', since=start)
+        self.assertNotIn('waiting up to', self.exit())
+        with open(os.path.join(self.sb.home, 'calls')) as f:
+            self.assertEqual(f.read().splitlines(), ['holder', proj, 'resume', SID_C])
 
     def test_restore_dropped_in_the_line_editor_still_prefills(self):
         """A precmd hook of the user's fails at the first prompt: zsh skips scheduled events,
