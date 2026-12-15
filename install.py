@@ -62,7 +62,6 @@ BACKUPS = os.path.join(STATE, '.backups')
 MANIFEST = os.path.join(STATE, 'install-manifest.json')
 CLAUDE_DIR = os.environ.get('CLAUDE_CONFIG_DIR', '')  # as rxr-core reads it
 CLAUDE_DIR = CLAUDE_DIR if CLAUDE_DIR.startswith('/') else os.path.join(HOME, '.claude')
-CLAUDE = os.path.join(CLAUDE_DIR, 'settings.json')
 CODEX = os.path.join(HOME, '.codex', 'hooks.json')
 AGY = os.path.join(HOME, '.gemini', 'config', 'hooks.json')
 COPILOT_DIR = os.environ.get('COPILOT_HOME', '')  # as rxr-core reads them
@@ -75,7 +74,7 @@ OPENCODE_DIR = OPENCODE_DIR if OPENCODE_DIR.startswith('/') else os.path.join(xd
 # rendered) and opencode 2.x's plugins/rxr/tui.ts (src/rxr-opencode.ts, rendered) are all
 # rxr's; opencode 1.x's tui.json (opencode_tui()) gets one "plugin" entry unless this is a
 # pure 2.x config dir (cli.json present and no tui.json/tui.jsonc)
-HOMES = {'copilot': COPILOT_DIR, 'pi': PI_DIR, 'opencode': OPENCODE_DIR}
+HOMES = {'claude': CLAUDE_DIR, 'copilot': COPILOT_DIR, 'pi': PI_DIR, 'opencode': OPENCODE_DIR}
 PLUGIN = os.path.join(DATA, 'rxr-opencode.ts')  # what opencode 1.x's tui.json lists
 CONFIG = os.path.join(xdg('XDG_CONFIG_HOME', '.config'), 'rxr', 'config')  # the user's settings: never touched
 
@@ -221,15 +220,29 @@ class Ctx:
         """(config files, directories, files whose opencode "plugin" key install created)
         install created, and {agent: directories} it wrote to."""
         def paths(v):
-            return {p for p in v if isinstance(p, str) and p.startswith('/')} if isinstance(v, list) else set()
+            if not isinstance(v, list) or not all(isinstance(p, str) and p.startswith('/') for p in v):
+                raise ValueError
+            return set(v)
+
         try:
             with open(MANIFEST, encoding='utf-8') as f:
                 d = json.load(f)
-            homes = d.get('homes') if isinstance(d.get('homes'), dict) else {}
-            return (paths(d.get('created')), paths(d.get('dirs')), paths(d.get('keys')),
-                    {a: paths(homes.get(a)) for a in HOMES})
-        except (OSError, ValueError, AttributeError, TypeError):
-            return set(), set(), set(), {a: set() for a in HOMES}
+        except FileNotFoundError:
+            d = {}
+        if not isinstance(d, dict) or not isinstance(d.get('homes', {}), dict):
+            raise ValueError
+        homes = {a: paths(v) for a, v in d.get('homes', {}).items()}
+        return paths(d.get('created', [])), paths(d.get('dirs', [])), paths(d.get('keys', [])), homes
+
+    def targets(self, agent, current, removing):
+        if not removing:
+            return [current]
+        homes = set(self.homes.get(agent, ()))
+        # Older manifests only recorded Claude and zsh files that install created.
+        name = {'claude': 'settings.json', 'zsh': '.zshrc'}.get(agent)
+        if name:
+            homes.update(os.path.dirname(p) for p in self.created if os.path.basename(p) == name)
+        return [current] + sorted(homes - {current})
 
     def state(self):
         return copy.deepcopy((self.created, self.dirs, self.keys, self.homes))
@@ -251,7 +264,7 @@ class Ctx:
     def clear(self):
         """Uninstall went through: nothing of install's is left to remember."""
         self.created, self.dirs, self.keys = set(), set(), set()
-        self.homes = {a: set() for a in HOMES}
+        self.homes = {}
 
     def mkdirs(self, d, mode=0o777):
         """mkdir -p that records each directory it creates, so uninstall can remove it again."""
@@ -422,8 +435,7 @@ def is_ours(line):
     return line.endswith(MARK) and 'rxr.zsh' in line
 
 
-def zshrc(ctx, add):
-    path = zshrc_path()
+def zshrc(ctx, path, add):
     raw = read_text(path)
     lines = (raw or '').split('\n')
     have = [ln for ln in lines if is_ours(ln)]
@@ -431,6 +443,7 @@ def zshrc(ctx, add):
     keep = [ln for ln in lines if not is_ours(ln)]
     text = '\n'.join(keep)
     if add:
+        ctx.homes.setdefault('zsh', set()).add(os.path.dirname(path))
         if have == [want]:
             return say(path, t('present'), 'rxr')
         if text and not text.endswith('\n'):
@@ -730,8 +743,8 @@ def edit_json(ctx, path, tag, home_dir, fn, removing):
 def configs(ctx, removing):
     """(agent, path, apply): apply(ctx, removing) adds or removes rxr's part of path and
     returns the list of (action, key) it logged. Each agent only where it is installed: its
-    own directory (the last argument) exists. Copilot CLI, Pi and opencode: on uninstall,
-    also in each directory an earlier install wrote to (the manifest)."""
+    own directory (the last argument) exists. Uninstall also checks directories
+    recorded by earlier installs."""
     def json_target(path, tag, home_dir, ops):
         add, rm = ops
         return lambda ctx, removing: edit_json(ctx, path, tag, home_dir, rm if removing else add, removing)
@@ -743,21 +756,22 @@ def configs(ctx, removing):
         def run(ctx, removing):
             log = apply(ctx, removing)
             if log and not removing:
-                ctx.homes[agent].add(home)
+                ctx.homes.setdefault(agent, set()).add(home)
             return log
         return run
 
     events = (('SessionStart', 'start'), ('SessionEnd', 'end'))
-    out = [('claude', CLAUDE, json_target(CLAUDE, 'claude-settings.json', os.path.dirname(CLAUDE),
-                                          claude_like('claude', events))),
-           ('codex', CODEX, json_target(CODEX, 'codex-hooks.json', os.path.dirname(CODEX),
+    out = [('codex', CODEX, json_target(CODEX, 'codex-hooks.json', os.path.dirname(CODEX),
                                         claude_like('codex', events))),
            ('agy', AGY, json_target(AGY, 'agy-hooks.json', os.path.join(HOME, '.gemini', 'antigravity-cli'),
                                     agy_ops()))]
     for agent, now in HOMES.items():
-        homes = [now] + (sorted(ctx.homes[agent] - {now}) if removing else [])
-        for home in homes:
-            if agent == 'copilot':
+        for home in ctx.targets(agent, now, removing):
+            if agent == 'claude':
+                path = os.path.join(home, 'settings.json')
+                apply = json_target(path, 'claude-settings.json', home, claude_like('claude', events))
+                out.append((agent, path, remembered(agent, home, apply)))
+            elif agent == 'copilot':
                 path = os.path.join(home, 'hooks', 'rxr.json')
                 apply = own_target(path, home, copilot_hooks, copilot_mine)
                 out.append((agent, path, remembered(agent, home, apply)))
@@ -822,7 +836,9 @@ def uninstall(ctx, keep_code=False):
     """keep_code: setup --remove, the code is the package's to remove."""
     for _, path, apply in configs(ctx, True):
         ctx.guard(path, apply, True)
-    ctx.guard(zshrc_path(), zshrc, False)
+    for home in ctx.targets('zsh', os.path.dirname(zshrc_path()), True):
+        path = os.path.join(home, '.zshrc')
+        ctx.guard(path, zshrc, path, False)
     if ctx.bad:  # an entry may be left that runs rxr-core: keep the code until it is gone
         ctx.failed = True
         for p in ctx.bad:
@@ -843,7 +859,7 @@ def install(ctx, copy=True):
     """copy=False: setup, the code is already where DATA says."""
     if copy and not install_code(ctx):
         return False
-    ctx.guard(zshrc_path(), zshrc, True)
+    ctx.guard(zshrc_path(), zshrc, zshrc_path(), True)
     codex_changed = False
     for agent, path, apply in configs(ctx, False):
         log = ctx.guard(path, apply, False) or []
@@ -934,7 +950,11 @@ def main(argv):
         use_code(HERE)
         if not code_present():
             return 1
-    ctx = Ctx(dry, python)
+    try:
+        ctx = Ctx(dry, python)
+    except (OSError, ValueError) as e:
+        print('%-40s %s' % (tilde(MANIFEST), t('failed', why(e))), file=sys.stderr)
+        return 1
     if cmd == 'uninstall' or remove:
         uninstall(ctx, keep_code=cmd == 'setup')
     elif not install(ctx, copy=cmd == 'install'):

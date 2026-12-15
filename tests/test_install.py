@@ -388,6 +388,54 @@ class Install(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(cfg, 'settings.json')), 'created by install, now empty')
         self.assertTrue(os.path.isdir(cfg), 'the user\'s config dir stays')
 
+    def test_uninstall_after_claude_config_dir_and_zdotdir_change(self):
+        custom = os.path.join(self.sb.root, 'custom')
+        settings = os.path.join(custom, 'settings.json')
+        rcfile = os.path.join(custom, '.zshrc')
+        write_json(settings, CLAUDE)
+        with open(rcfile, 'w') as f:
+            f.write(ZSHRC)
+        rc, _, err = self.sb.install(env={'CLAUDE_CONFIG_DIR': custom, 'ZDOTDIR': custom})
+        self.assertEqual(rc, 0, err)
+        self.install()  # upgrade with the default paths
+        self.install('uninstall')
+        with open(settings) as f:
+            self.assertEqual(json.load(f), CLAUDE)
+        with open(rcfile) as f:
+            self.assertEqual(f.read(), ZSHRC)
+        self.assertEqual(self.snapshot(), self.original)
+
+    def test_uninstall_finds_custom_files_created_by_an_older_install(self):
+        custom = os.path.join(self.sb.root, 'custom')
+        os.makedirs(custom)
+        rc, _, err = self.sb.install(env={'CLAUDE_CONFIG_DIR': custom, 'ZDOTDIR': custom})
+        self.assertEqual(rc, 0, err)
+        manifest = os.path.join(self.sb.state, 'install-manifest.json')
+        with open(manifest) as f:
+            old = json.load(f)
+        old.pop('homes', None)
+        write_json(manifest, old)
+        self.install('uninstall')
+        self.assertEqual(os.listdir(custom), [])
+
+    def test_broken_manifest_stops_changes_until_repaired(self):
+        self.install()
+        manifest = os.path.join(self.sb.state, 'install-manifest.json')
+        with open(manifest) as f:
+            saved = json.load(f)
+        with open(manifest, 'w') as f:
+            f.write('{"created": ["' + CANARY)
+        before = tree(self.sb.home)
+        for args in ((), ('uninstall',)):
+            rc, out, err = self.sb.install(*args)
+            self.assertEqual(rc, 1)
+            self.assertIn('install-manifest.json', err)
+            self.assertNotIn(CANARY, out + err)
+            self.assertEqual(tree(self.sb.home), before)
+        write_json(manifest, saved)
+        self.install('uninstall')
+        self.assertEqual(self.snapshot(), self.original)
+
     def test_symlinked_config_prints_the_path_given(self):
         real = os.path.join(self.sb.root, 'dotfiles', 'claude-settings.json')
         os.makedirs(os.path.dirname(real))
@@ -768,7 +816,8 @@ class NewAgents(unittest.TestCase):
                 self.assertEqual(json.load(f)['plugin'], [os.path.join(sb.data, 'rxr-opencode.ts')])
             self.assertFalse(os.path.exists(os.path.join(sb.home, '.config', 'opencode')))
             with open(os.path.join(sb.state, 'install-manifest.json')) as f:
-                self.assertEqual(json.load(f)['homes'], {'copilot': [cop], 'pi': [pi], 'opencode': [oc]})
+                self.assertEqual(json.load(f)['homes'], {'copilot': [cop], 'pi': [pi], 'opencode': [oc],
+                                                         'zsh': [sb.home]})
             rc, out, err = sb.install('uninstall', env={'OPENCODE_CONFIG_DIR': os.path.join(sb.root, 'other-oc')})
             self.assertEqual(rc, 0, err)
             self.assertFalse(os.path.exists(os.path.join(cop, 'hooks')))
