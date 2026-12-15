@@ -1,0 +1,55 @@
+name: Homebrew
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - packaging/homebrew/Formula/rxr.rb
+      - .github/workflows/homebrew.yml
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+jobs:
+  formula:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - run: ruby -c packaging/homebrew/Formula/rxr.rb
+
+      - name: Verify source archive and SHA-256
+        shell: python3 -I {0}
+        run: |
+          import hashlib
+          import re
+          import subprocess
+          from pathlib import Path
+
+          formula = Path("packaging/homebrew/Formula/rxr.rb").read_text()
+
+          def field(name, pattern):
+              lines = re.findall(rf"^[ \t]*{name}\b.*", formula, re.MULTILINE)
+              if len(lines) != 1:
+                  raise SystemExit(f"Expected exactly one {name} declaration")
+              match = re.fullmatch(rf'{name}[ \t]+"{pattern}"', lines[0].strip())
+              if not match:
+                  raise SystemExit(f"Invalid {name} declaration")
+              return match[1]
+
+          base = "https://github.com/iTofu/rxr/archive/refs/tags/"
+          tag = field("url", re.escape(base) + r"(v[0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz")
+          expected = field("sha256", r"([0-9a-f]{64})")
+
+          archive = subprocess.check_output([
+              "curl", "--disable", "--fail", "--silent", "--show-error",
+              "--retry", "2", "--max-time", "45",
+              f"https://codeload.github.com/iTofu/rxr/tar.gz/refs/tags/{tag}",
+          ])
+          actual = hashlib.sha256(archive).hexdigest()
+          if actual != expected:
+              raise SystemExit(f"{tag} SHA-256 mismatch: expected {expected}, got {actual}")
+          print(f"{tag} SHA-256 verified: {actual}")

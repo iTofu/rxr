@@ -3,7 +3,20 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: &ignored_paths
+      - 'README*.md'
+      - 'CHANGELOG.md'
+      - 'CONTRIBUTING.md'
+      - 'docs/**/*.md'
+      - 'docs/demo/**/*.gif'
+      - 'docs/demo/**/*.png'
+      - 'docs/demo/**/*.jpg'
+      - 'docs/demo/**/*.jpeg'
+      - 'docs/demo/**/*.webp'
+      - 'docs/demo/**/*.svg'
+      - 'packaging/homebrew/Formula/rxr.rb'
   pull_request:
+    paths-ignore: *ignored_paths
 
 permissions:
   contents: read
