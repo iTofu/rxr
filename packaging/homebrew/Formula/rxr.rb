@@ -4,8 +4,8 @@
 class Rxr < Formula
   desc "Resume the agent sessions of Rex terminal panes after a Rex Server restart"
   homepage "https://github.com/iTofu/rxr"
-  url "https://github.com/iTofu/rxr/archive/refs/tags/v0.1.1.tar.gz"
-  sha256 "45506c86dfdb87aeae9520a8e126cbf2f95c678250ef260a6731ba91128d3ced"
+  url "https://github.com/iTofu/rxr/archive/refs/tags/v0.1.2.tar.gz"
+  sha256 "ef745f50a8fd3e900af775746c16394f717cd986cf0acc6cf672b39231cb4f2e"
   license "MIT"
 
   # rxr needs Python 3.9+ and its standard library only. On macOS that is /usr/bin/python3,
