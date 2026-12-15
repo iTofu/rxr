@@ -77,7 +77,7 @@ _rxr_read() {
   _rxr_lines=()
   [[ -r $_rxr_file ]] || return 1
   local line
-  while IFS= read -r line; do _rxr_lines+=("$line"); done < $_rxr_file
+  while IFS= read -r line || [[ -n $line ]]; do _rxr_lines+=("$line"); done < $_rxr_file
   return 0
 }
 
@@ -93,7 +93,14 @@ _rxr_write() {
 }
 
 _rxr_preexec() {
+  local rc=$?
   emulate -L zsh -o extendedglob
+  # Ctrl-C can leave Rex's restore without a precmd until its fallback fires.
+  # If the user types first, finish the restore before replacing its key.
+  if [[ -n $_rxr_cur ]] && (( ${#rex_argv} )); then
+    _rxr_finish $_rxr_cur $rc
+    _rxr_cur=
+  fi
   _rxr_boot_once                                    # before this command's row is written
   local typed=$1 w first
   [[ $typed == ' '* ]] && { _rxr_cur=; return; }    # HIST_IGNORE_SPACE: not recorded either

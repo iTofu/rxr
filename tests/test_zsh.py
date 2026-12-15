@@ -81,6 +81,14 @@ class Zsh(unittest.TestCase):
         rows = self.sb.read_rows()
         self.assertEqual([(r[12], r[13:]) for r in rows], [('ls *', []), ('ls', ['5']), ('ls ?', ['1'])])
 
+    def test_last_record_without_newline_survives_next_command(self):
+        previous = row('111.1', 100, cmd='make', cwd=self.sb.home)
+        os.makedirs(self.sb.state)
+        with open(self.sb.path(), 'w') as f:
+            f.write(previous)
+        self.zsh(RUN, 'ls', '0')
+        self.assertEqual(self.sb.read_rows()[0], previous.split('\t'))
+
     def test_at_most_ten_rows(self):
         args = []
         for i in range(12):
@@ -665,17 +673,19 @@ esac
         return t
 
     def assert_quiet(self):
+        # The exit command itself may push the restored run out of the last three.
+        rows = self.sb.read_rows()
         out = self.exit()
         self.assertNotIn('Before Rex restarted', out)
-        self.assertEqual([r[12] for r in self.sb.read_rows()][:2], ['claude', 'claude --resume ' + SID_A],
+        self.assertEqual([r[12] for r in rows][:2], ['claude', 'claude --resume ' + SID_A],
                          'the restored run is recorded')
+        self.assertEqual(rows[1][3:5], ['exit', '130'], 'and closed with its status')
 
     def test_ctrl_c_on_a_restored_agent_then_the_fallback(self):
         t = self.ctrl_c(fallback=1, wait=2.5)   # the fallback is due by the time Ctrl-C is in
         self.assertEqual(self.wait_for('rex-job'), 'fallback\n', 'the fallback finished the job')
         self.assertEqual(self.line_at_next_prompt('print -r -- ONE$((1))', 'ONE1'), '\n', t.out)
         self.assert_quiet()
-        self.assertEqual(self.sb.read_rows()[1][3:5], ['exit', '130'], 'and closed with its status')
 
     def test_ctrl_c_on_a_restored_agent_then_a_command_before_the_fallback(self):
         t = self.ctrl_c(fallback=5, wait=0)
