@@ -40,7 +40,9 @@ class PendingSessions(unittest.TestCase):
                 mock.patch.object(c, 'codex_candidates', side_effect=lambda cwd, pids: pids), \
                 mock.patch.object(c, 'ancestors', return_value=chain), \
                 mock.patch.object(c, 'codex_report', return_value=report), \
-                mock.patch.object(c.time, 'sleep', side_effect=AssertionError('prompt must not wait')):
+                mock.patch.object(c, 'time', wraps=time) as clock:
+            # subprocess.wait() can sleep while reaping ps. Only rxr's own retries matter.
+            clock.sleep.side_effect = AssertionError('prompt must not wait')
             yield
 
     def test_spawn_failure_leaves_only_private_identity_evidence(self):
