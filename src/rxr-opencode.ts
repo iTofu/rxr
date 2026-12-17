@@ -1,8 +1,8 @@
 // rxr: tells rxr which opencode session the TUI in this Rex pane shows, so that after a Rex
 // Server restart the pane's new shell can offer `opencode -s <id>`. Supports opencode 1.x
 // (`tui`, loaded via `~/.local/share/rxr/rxr-opencode.ts` in tui.json) and opencode 2.x
-// (`setup`, auto-discovered from `$OPENCODE_CONFIG_DIR/plugins/rxr/tui.ts`); `install.py`
-// writes both with the installed `rxr-core` path filled in, and `install.py uninstall` takes
+// (`setup`, auto-discovered from `$OPENCODE_CONFIG_DIR/plugins/rxr/tui.ts`); `rxr-core install`
+// writes both with the installed `rxr-core` path filled in, and `make uninstall` takes
 // them back. A TUI plugin because the TUI is the process in the pane: server plugins run
 // elsewhere. In 2.x, cwd prefers the session's `location.directory` (which may differ from
 // `process.cwd()` when switching sessions in one TUI) and falls back to `process.cwd()`.

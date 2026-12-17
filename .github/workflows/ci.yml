@@ -37,12 +37,17 @@ jobs:
         include:
           - os: ubuntu-24.04
             python: '3.9'
-          # the interpreter the Homebrew formula pins on macOS: setup-python's 3.9 is a 3.9.x
-          # build of its own, not the Command Line Tools' /usr/bin/python3
+          # Run the CLI tests with the Python bundled with Command Line Tools too.
           - os: macos-latest
             python: system
     steps:
       - uses: actions/checkout@v7
+
+      - name: Use minimum supported Rust on Ubuntu 24.04
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          rustup toolchain install 1.80.0 --profile minimal
+          rustup override set 1.80.0
 
       - uses: actions/setup-python@v7
         if: matrix.python != 'system'

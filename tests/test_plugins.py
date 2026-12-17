@@ -9,9 +9,10 @@ import shutil
 import subprocess
 import unittest
 
-from helpers import BLOCK_A, SID_A, SID_B, SID_C, Sandbox, load_install
+from helpers import BLOCK_A, REPO, SID_A, SID_B, SID_C, Sandbox
 
 NODE = shutil.which('node')
+CORE_PATH = b'"@RXR_CORE@"'
 
 
 def node_runs_ts():
@@ -237,12 +238,12 @@ class Plugins(unittest.TestCase):
         self.sb.cleanup()
 
     def run_with(self, src, harness, core=None, block=BLOCK_A):
-        with open(os.path.join(load_install().SRC, src), 'rb') as f:
+        with open(os.path.join(REPO, 'src', src), 'rb') as f:
             data = f.read()
-        self.assertIn(load_install().CORE_PATH, data)
+        self.assertIn(CORE_PATH, data)
         ts = os.path.join(self.sb.root, src)
         with open(ts, 'wb') as f:
-            f.write(data.replace(load_install().CORE_PATH, json.dumps(core or self.core).encode()))
+            f.write(data.replace(CORE_PATH, json.dumps(core or self.core).encode()))
         js = os.path.join(self.sb.root, 'harness.mjs')
         with open(js, 'w') as f:
             f.write(harness)

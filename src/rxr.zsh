@@ -1,15 +1,15 @@
 # rxr: remember what runs in this Rex pane; after a Rex Server restart, the
 # first prompt of the new shell says what it was.  See `rxr -h`.
 #
-# Sourced from ~/.zshrc (the line install.py adds), only for interactive shells
+# Sourced from ~/.zshrc (the line the installer adds), only for interactive shells
 # in a Rex pane.  preexec / precmd use zsh builtins only (zsh/datetime, sysopen and
 # zsystem flock of zsh/system, and the zf_mv / zf_chmod / zf_mkdir / zf_rm builtins of zsh/files,
-# nothing else of that module).  The record format is documented in ./rxr-core.
+# nothing else of that module).  The record format is shared with src/storage.rs.
 
 # Inside tmux / screen, REX_BLOCK is only inherited (the server started from a Rex pane):
 # those panes are not that Rex pane, so neither record nor show anything there.
 [[ -o interactive && -n ${REX_BLOCK-} && -z ${TMUX-} && -z ${STY-} ]] || return 0
-# the record file is named after the block id: only the shape rxr-core reads (PANE_RE)
+# the record file is named after the block id: only the shape accepted by storage::valid_block
 [[ $REX_BLOCK == block:[0-9A-Za-z]* && ${REX_BLOCK#block:} != *[^0-9A-Za-z_-]* ]] || return 0
 (( ${+_rxr_file} )) && return 0
 zmodload -F zsh/datetime p:EPOCHSECONDS p:EPOCHREALTIME b:strftime 2>/dev/null || return 0
@@ -21,7 +21,7 @@ zmodload -F zsh/langinfo p:langinfo 2>/dev/null
 # $XDG_STATE_HOME/rxr; a relative XDG_STATE_HOME is ignored, as the spec says
 typeset -g _rxr_dir=${${${XDG_STATE_HOME-}:#[^/]*}:-$HOME/.local/state}/rxr
 typeset -g _rxr_file=$_rxr_dir/${REX_BLOCK#block:}
-typeset -g _rxr_lockf=$_rxr_dir/.lock-${REX_BLOCK#block:}   # shared with rxr-core: locked()
+typeset -g _rxr_lockf=$_rxr_dir/.lock-${REX_BLOCK#block:}   # shared with storage::lock_pane
 typeset -g _rxr_lockfd=
 # :a, not :A: through Homebrew's opt/rxr symlink, so `brew upgrade` (which deletes the old
 # version's directory) does not pull rxr-core away from a shell that is already open
@@ -147,7 +147,7 @@ _rxr_preexec() {
   (( ${_rxr_agents[(Ie)${first:t}]} )) && kind=${first:t}
   local cmd=$typed dir=${PWD//[${~_rxr_ctl}]/ }
   # a line that looks like it holds a secret is stored as its program only: the same test
-  # as mask() in rxr-core (SECRET_RE, or LONG_RUN once session ids, ID_RE, are taken out)
+  # as in ui::mask, exempting whole session IDs from the long-token check
   # ID_RE: not part of a longer run of letters and digits (the padding stands for the ends)
   local hex='[0-9A-Fa-f]' bare=" $cmd "
   local id="(${hex}(#c8)-${hex}(#c4)-${hex}(#c4)-${hex}(#c4)-${hex}(#c12)|ses_[0-9A-Za-z](#c26))"

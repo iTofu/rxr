@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.0 - 2026-12-18
+
+- The core and installer now ship as a native Rust executable. Source builds
+  require Rust 1.80+ with Cargo and a C compiler. The installed hooks and
+  resume commands run without Python.
+- Upgrade a source install with `make install`. Existing shell hooks, pane
+  history, pending Codex IDs and configuration continue to work. The installer
+  removes the old Python modules after publishing the new executable.
+- On Homebrew, run `rxr setup` after `brew upgrade rxr`. Open a new shell to
+  load the updated integration.
+
+The [measurements and raw samples](https://github.com/iTofu/rxr/blob/v0.3.0/docs/benchmarks/2026-12-18-rust.md)
+cover startup, recovery and session lookup on Apple silicon.
+
 ## 0.2.0 - 2026-12-18
 
 - Interactive Rex shells now identify their panes independently of command

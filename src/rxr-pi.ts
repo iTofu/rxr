@@ -1,6 +1,6 @@
 // rxr: tells rxr which Pi session runs in this Rex pane, so that after a Rex Server restart
-// the pane's new shell can offer `pi --session <id>`. Installed by rxr's install.py (which
-// fills in the path below) as <Pi agent dir>/extensions/rxr.ts; `install.py uninstall`
+// the pane's new shell can offer `pi --session <id>`. Installed by the rxr installer (which
+// fills in the path below) as <Pi agent dir>/extensions/rxr.ts; `make uninstall`
 // removes it. Only the interactive UI with a saved session is reported: not --print, json,
 // rpc or --no-session runs.
 import { spawn } from "node:child_process";

@@ -1,27 +1,27 @@
 PYTHON ?= python3
 export PYTHONDONTWRITEBYTECODE := 1
-# rxr-core is pinned to the interpreter running install.py, unless PYTHON is given
-# (make install PYTHON=/usr/bin/python3): then to that path, as written
-PIN := $(if $(filter file,$(origin PYTHON)),,--python '$(PYTHON)')
+CORE := target/release/rxr-core
 
-.PHONY: test check install uninstall dry-run clean
+.PHONY: build test check install uninstall dry-run clean
+
+build:
+	cargo build --release --locked
 
 test: check
+	cargo test --release --locked
 	$(PYTHON) -B tests/run.py
 
-check:
-	$(PYTHON) -B -c 'import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' \
-		src/rxr-core src/*.py install.py tests/*.py
+check: build
 	zsh -n src/rxr.zsh
 
-install:
-	$(PYTHON) -B install.py $(PIN)
+install: build
+	$(CORE) install
 
-uninstall:
-	$(PYTHON) -B install.py uninstall
+uninstall: build
+	$(CORE) install uninstall
 
-dry-run:
-	$(PYTHON) -B install.py $(PIN) --dry-run
+dry-run: build
+	$(CORE) install --dry-run
 
 clean:
-	find . -name __pycache__ -type d -prune -exec rm -rf {} +
+	cargo clean

@@ -4,14 +4,8 @@ Nothing here reads or writes the real HOME. Every subprocess gets an environment
 from scratch (no inherited HOME, ZDOTDIR, XDG_*, LANG, TMUX, ...), with a fake `rex` first
 on PATH so the real Rex server is never asked anything.
 
-The test process itself runs with an environment cut down to PATH and TMPDIR, and a HOME of
-its own that does not exist (NOWHERE), so that nothing of the developer's (HOME, XDG_*,
-CLAUDE_CONFIG_DIR, COPILOT_HOME, PI_CODING_AGENT_*, OPENCODE_*, REX_BLOCK, TMUX, LANG, ...)
-reaches rxr-core loaded in-process (load_core) either.
-
-Every Python subprocess runs the Python running the tests (`make test PYTHON=...`), never
-whatever `python3` the PATH has: rxr-core and rxr.zsh run from a copy in the sandbox with
-rxr-core pinned to it the way install.py pins it, install.py runs under it.
+The test process itself has an empty home. Shells use a private copy of the
+built executable and zsh integration. Each test may override its own tools.
 """
 import atexit
 import json
@@ -19,13 +13,11 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CORE = os.path.join(REPO, 'src', 'rxr-core')
-INSTALL = os.path.join(REPO, 'install.py')
+CORE = os.path.join(REPO, 'target', 'release', 'rxr-core')
 REAL_HOME = os.path.expanduser('~')
 TIME_RE = re.compile(r'\b\d\d-\d\d \d\d:\d\d:\d\d\b')
 ANSI = re.compile(r'\033\[[0-9;]*m')
@@ -49,45 +41,12 @@ os.environ.update(_env, HOME=NOWHERE, TZ='UTC')  # TZ: expected times are comput
 time.tzset()
 
 
-_install = None
-
-
 def stand_in(path, seconds=30):
     """argv of a process that runs as `path` (an agent's name) and just waits. A link to zsh,
     not to sleep: a multi-call coreutils (uutils on Ubuntu 25.10+) picks its applet by argv[0]
     and exits at once as `claude` or `codex`. zselect waits without a child to leave behind."""
     os.symlink('/bin/zsh', path)
     return [path, '-fc', 'zmodload zsh/zselect && zselect -t %d' % (seconds * 100)]
-
-
-def load_install():
-    """Import install.py as a module (rendered() is how it pins rxr-core), without bytecode."""
-    global _install
-    if _install is None:
-        import importlib.machinery
-        import importlib.util
-        sys.dont_write_bytecode = True
-        loader = importlib.machinery.SourceFileLoader('rxr_install', INSTALL)
-        _install = importlib.util.module_from_spec(importlib.util.spec_from_loader('rxr_install', loader))
-        loader.exec_module(_install)
-    return _install
-
-
-def load_core(sb=None):
-    """Import src/rxr-core as a module, without bytecode. Its paths (HOME, STATE, CLAUDE,
-    COPILOT, PI, OPENCODE, ...) come from the sandbox sb's environment, or from NOWHERE."""
-    import importlib.machinery
-    import importlib.util
-    from unittest import mock
-    sys.dont_write_bytecode = True
-    loader = importlib.machinery.SourceFileLoader('rxr_core', CORE)
-    spec = importlib.util.spec_from_loader('rxr_core', loader)
-    mod = importlib.util.module_from_spec(spec)
-    env = dict(sb.env) if sb else {'HOME': NOWHERE, 'PATH': os.environ.get('PATH', ''), 'TZ': 'UTC'}
-    with mock.patch.dict(os.environ, env, clear=True):
-        loader.exec_module(mod)
-    mod.ZH = False  # whatever the language of the test run: expected strings are English
-    return mod
 
 
 class Sandbox:
@@ -120,15 +79,10 @@ class Sandbox:
             self.data = os.path.join(self.home, '.local', 'share', 'rxr')
             self.config = os.path.join(self.home, '.config', 'rxr', 'config')
         self.fake('rex', FAKE_REX_FAIL)
-        self.code = os.path.join(self.root, 'code')  # src/, rxr-core pinned to this Python
+        self.code = os.path.join(self.root, 'code')
         os.makedirs(self.code)
-        for name, mode in load_install().FILES:
-            p = os.path.join(self.code, name)
-            with open(p, 'wb') as f:
-                f.write(load_install().rendered(name, sys.executable))
-            os.chmod(p, mode)
-        self.core_bin = os.path.join(self.code, 'rxr-core')
-        self.zsh_src = os.path.join(self.code, 'rxr.zsh')
+        self.core_bin = shutil.copy2(CORE, self.code)
+        self.zsh_src = shutil.copy2(os.path.join(REPO, 'src', 'rxr.zsh'), self.code)
 
     def fake(self, name, text):
         p = os.path.join(self.bin, name)
@@ -180,7 +134,7 @@ class Sandbox:
         return self.run([self.core_bin] + list(args), **kw)
 
     def install(self, *args, **kw):
-        return self.run([sys.executable, '-IB', INSTALL] + list(args), block=None, **kw)
+        return self.run([CORE, 'install'] + list(args), block=None, **kw)
 
 
 def row(key, t0, kind='cmd', sid='-', state='exit', code='0', t1=None, spid=DEAD, apid='-',

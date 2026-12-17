@@ -14,7 +14,7 @@ Rex 服务端重启后（Restart Server、服务端更新、崩溃或 Mac 重启
 brew install iTofu/tap/rxr
 rxr setup   # 可先预览改动：rxr setup --dry-run
 ```
-*需要 Rex 窗格使用 **zsh**、Python 3.9+ 及 `PATH` 里的 `rex` 命令（在 macOS 上测试过；Linux 应该也能用，但测得少）。[完整安装](#安装) · [卸载](#卸载)*
+*Rex 窗格里需要用 **zsh**，并且 `rex` 命令要在 `PATH` 里。在 macOS 上测试过，Linux 上测得少。[完整安装](#安装) · [卸载](#卸载)*
 
 ## 效果
 
@@ -84,14 +84,14 @@ $ rxr resume 3f2a9c1e-…  # claude --resume 3f2a9c1e-…
 - **Codex 重连。** 只有共享后台进程持有会话时，rxr 直接调用 `codex resume`。此前，rxr 会等待后台进程释放会话，最长等 90 秒。rxr 会检查已记录的终端、显式按 ID 接回的终端和独立写入会话的进程。仅通过共享后台连接、又缺少终端记录的客户端可能无法识别。Copilot CLI、Pi 和 opencode 的检查只依赖 rxr 自己的记录。
 - **手敲的接回也算。** 在提示符下直接敲的 `claude -r` / `--resume <ID>`、`codex resume <ID>`、`agy -r` / `--resume` / `--conversation <ID>`、`copilot -r` / `--resume <ID>`、`pi --session <ID>`、`opencode -s` / `--session <ID>` 会被马上认作对应的会话，agent 还没报上来也一样：别的窗格里的 `rxr resume` 会当场拒绝。
 - **tmux、screen 里不管。** 从 Rex 窗格里启动的 tmux 或 screen 会继承这个窗格的 ID，用在它们自己的窗格上是错的，所以 rxr 在里面什么都不记，也什么都不显示。
-- **语言。** 默认英文；`LC_ALL`、`LC_MESSAGES`、`LANG` 里第一个非空的以 `zh` 开头时用中文。用 `rxr config set lang en` 或 `zh` 可以无视系统语言直接指定（见[设置](#设置)），重启提示、`rxr` 和安装脚本都照这个来。设了 `NO_COLOR` 或 stderr 不是终端时不输出颜色。
+- **语言。** 默认英文；`LC_ALL`、`LC_MESSAGES`、`LANG` 里第一个非空的以 `zh` 开头时用中文。用 `rxr config set lang en` 或 `zh` 可以无视系统语言直接指定（见[设置](#设置)），重启提示、`rxr` 和安装器都照这个来。设了 `NO_COLOR` 或 stderr 不是终端时不输出颜色。
 
 ## 环境要求
 
 - [Rex](https://www.superlogical.com/rex/docs/installation)，并且 `rex` 命令在 `PATH` 里。rxr 用它显示 `rxr -a` 里的窗格名称，以及每天清理已关闭窗格的记录。
 - Rex 窗格里的 shell 是 zsh。
-- Python 3.9 或更新版本。版本更低时安装脚本会拒绝安装。Homebrew 装的用 macOS 自带的 `/usr/bin/python3`（Linux 上用 Homebrew 的 Python）。
 - `ps` 和 `lsof`（用来判断会话是否还在运行）。
+- 从源码安装需要 Rust 1.80+、Cargo、`make` 和 C 编译器（用来编译内置的 SQLite）。只有黑盒测试需要 Python。
 - 在 macOS 上测试过。Linux 应该也能用，但测得少。
 - 要记 agent 会话，得装了下面任意一个 agent。rxr 往各家自己的配置里加 hook：
 
@@ -104,9 +104,9 @@ $ rxr resume 3f2a9c1e-…  # claude --resume 3f2a9c1e-…
 | [Pi](https://github.com/earendil-works/pi) | `~/.pi/agent/extensions/rxr.ts`（设了 `PI_CODING_AGENT_DIR` 时在它下面），rxr 自己的扩展 | `session_start`、`session_shutdown` |
 | [opencode](https://opencode.ai) | `$OPENCODE_CONFIG_DIR`（否则即 `$XDG_CONFIG_HOME/opencode`，默认 `~/.config/opencode`）：`plugins/rxr/tui.ts`（rxr 自己的文件，由 2.x 自动发现），以及 1.x 使用的 `tui.json`（只有 `tui.jsonc` 时改它）中指向 `~/.local/share/rxr/rxr-opencode.ts`（Homebrew 装的是 `$(brew --prefix)/opt/rxr/libexec/rxr-opencode.ts`）的 `plugin` 条目 | 界面上显示的会话，以及退出 |
 
-某个 agent 的目录（`~/.claude`、`~/.codex`、`~/.gemini/antigravity-cli`、`~/.copilot`、`~/.pi/agent`、`~/.config/opencode`）不存在时，安装脚本会跳过它。装好那个 agent 之后再跑一遍安装（或 `rxr setup`）即可。
+某个 agent 的目录（`~/.claude`、`~/.codex`、`~/.gemini/antigravity-cli`、`~/.copilot`、`~/.pi/agent`、`~/.config/opencode`）不存在时，安装器会跳过它。装好那个 agent 之后再跑一遍安装（或 `rxr setup`）即可。
 
-Codex 在你批准之前不会执行新加的 hook：装完后打开 Codex，运行 `/hooks`，批准 rxr 的条目。每次安装脚本改动了 Codex 的 hook，都会提醒你这一步。
+Codex 在你批准之前不会执行新加的 hook：装完后打开 Codex，运行 `/hooks`，批准 rxr 的条目。每次安装器改动了 Codex 的 hook，都会提醒你这一步。
 
 Codex 使用共享后台进程时，rxr 按工作目录查找交互式终端，也支持 `-C` 和 `--cd` 指定的含空格目录。多个终端匹配时，rxr 在后台向 Rex 查询 `program_resume_records`。新会话可能到首轮结束才上报。只要 Rex 显示候选进程仍在工作或等待用户确认，且该进程尚未上报会话，rxr 就继续等待恢复事件并定期复查。只有 OSC 7577 上报的进程号和会话 ID 能唯一确定窗格时才记录。接回命令由 rxr 根据 ID 生成。
 
@@ -131,37 +131,33 @@ brew install iTofu/tap/rxr
 rxr setup
 ```
 
-Homebrew 不能往你的主目录里写东西，所以 `~/.zshrc` 那一行和各个 hook 条目由 `rxr setup` 来加。它做的事和下面的安装脚本一样，只是不复制脚本：脚本留在 Homebrew 放的位置，写进配置的路径都是 `$(brew --prefix)/opt/rxr/libexec/`，这个路径不随版本变化。想先预览，用 `rxr setup --dry-run`。重复运行不会再改动任何东西。在 Rex 窗格里新开一个 shell 就开始记录。
+Homebrew 把运行文件放在 `$(brew --prefix)/opt/rxr/libexec/` 下。`rxr setup` 用这个固定路径往 `~/.zshrc` 里加一行，给已安装的 agent 配好 hook，并把 Pi 扩展和 opencode 2.x 插件分别复制到各自的目录里。想先预览，用 `rxr setup --dry-run`。重复运行不会再改动任何东西。在 Rex 窗格里新开一个 shell 就开始记录。
 
 > **之前用 `make install` 装过？** 先在仓库里运行一次 `make uninstall`，再新开一个 shell（或者把上面的命令换成 `command rxr setup`）：已经打开的 shell 里加载的 `rxr` 函数属于旧的安装，不认识 `setup`。两种安装方式同一时间只用一种；它们把自己写过什么记在同一个文件里，所以任何一种的卸载都会把另一种写的 hook 和 `~/.zshrc` 那一行一起撤掉。
 
 ### 从源码安装
 
-不想添加 tap 的话：
+v0.3.0 把核心和安装器编译成同一个 Rust 原生可执行文件 `rxr-core`。它内置 SQLite，用来以只读方式检查 opencode 会话。
 
 ```sh
 git clone https://github.com/iTofu/rxr
 cd rxr
-make install          # 或者：python3 install.py
+make install
 ```
 
-想先看看会改哪些地方，用 `make dry-run`（即 `python3 install.py --dry-run`）。
+`make install` 先运行 `cargo build --release --locked`，再调用 `target/release/rxr-core install`。想先看看会改哪些地方，用 `make dry-run`。它也会编译 `rxr-core`，调用安装器时加上 `--dry-run`。
 
-安装脚本做这几件事：
-
-- 把 `rxr-core`、配套的 Python 模块、`rxr.zsh` 和 opencode 1.x 插件 `rxr-opencode.ts` 复制到 `~/.local/share/rxr/`（即 `$XDG_DATA_HOME/rxr`）；
-- 在 `~/.zshrc`（设了 `ZDOTDIR` 时是 `$ZDOTDIR/.zshrc`，环境变量或 `~/.zshenv` 里设的都算）末尾加一行以 `# rxr` 结尾的配置，只在 Rex 窗格里的交互式 shell 中加载 `rxr.zsh`；
+- 安装器把 `rxr-core`、`rxr.zsh` 和 opencode 1.x 插件 `rxr-opencode.ts` 复制到 `~/.local/share/rxr/`（即 `$XDG_DATA_HOME/rxr`）。
+- 在 `~/.zshrc`（设了 `ZDOTDIR` 时是 `$ZDOTDIR/.zshrc`，环境变量或 `~/.zshenv` 里设的都算）末尾加一行以 `# rxr` 结尾的配置，只在 Rex 窗格里的交互式 shell 中加载 `rxr.zsh`。
 - 加上前面表格里的 hook 条目。Claude Code 和 Codex 只加 rxr 自己的 handler，你自己的 handler 原样保留，在同一个分组里也不动。Antigravity CLI 则单独加一个名为 `rxr` 的分组。opencode 会写入 `plugins/rxr/tui.ts`（供 2.x 自动发现，不碰 `cli.json`），并在 `tui.json(c)` 的 `plugin` 末尾加一项（保持你的插件顺序；如果已有 `cli.json` 且没有 `tui.json` / `tui.jsonc`，则跳过创建 `tui.json`）。Copilot CLI 的 hook 文件、Pi 的扩展和 opencode 的 `plugins/rxr/tui.ts` 都是 rxr 自己的文件，整个写入（里面写着装好的 `rxr-core` 的路径）。同名但不是 rxr 写的文件不会被改动。
 
 重复运行没有副作用。改配置文件之前，会先复制一份到 `~/.local/state/rxr/.backups/`，并打印备份的路径。改过的 JSON 文件会按两个空格缩进写回；键、值和它们的顺序不变。输出里只有文件名和键名，不打印文件内容。不是合法 JSON、或者结构和预期不符的配置文件不会被改动。
-
-装好的 `rxr-core` 在第一行写明用哪个 Python：默认是运行安装脚本的那个，也可以用 `make install PYTHON=/usr/bin/python3`（即 `python3 install.py --python /usr/bin/python3`）指定。路径按原样写入，不解析符号链接。hook 在你项目的目录里运行，那里的 `python3` 可能是版本管理工具的 shim，指向一个没装的版本；写死解释器后，hook 在那里也照常工作。
 
 在 Rex 窗格里新开一个 shell 就开始记录。
 
 ### 升级
 
-用 Homebrew 升级后，运行 `rxr setup` 更新 hook 和插件。
+用 Homebrew 升级后，再跑一遍 `rxr setup`。它会更新 hook，也会更新 Pi 扩展和 opencode 2.x 插件在各自目录里的副本。
 
 ```sh
 brew upgrade rxr && rxr setup
@@ -175,7 +171,7 @@ Codex 的 hook 命令未变时，原有授权继续有效。
 git pull && make install
 ```
 
-之前用 `PYTHON=` 指定过解释器的，这次也要给 `make install` 传入相同的值。默认使用运行安装脚本的 `python3`。
+`make install` 可以直接覆盖从源码安装的旧版，包括 Python 版。安装器会在原路径替换 `rxr-core`，清理旧的 Python 模块。窗格历史、待确认的 Codex 会话记录、设置和备份都保留在原处。
 
 升级后，在 Rex 窗格中新开一个 shell 来加载新版 zsh hook。已打开的 shell 下次调用时就会用到新版 `rxr-core`。重启 Pi 和 opencode 后，各自的新版插件生效。
 
@@ -247,17 +243,17 @@ rxr setup --remove
 brew uninstall rxr
 ```
 
-`rxr setup --remove` 撤掉 `rxr setup` 加上的东西，规则和下面一样；脚本留给 `brew uninstall` 去删。想先预览，用 `rxr setup --remove --dry-run`。
+`rxr setup --remove` 撤掉 `rxr setup` 加上的东西，规则和下面一样。运行文件由 `brew uninstall` 删除。想先预览，用 `rxr setup --remove --dry-run`。
 
 从源码装的：
 
 ```sh
-make uninstall        # 或者：python3 install.py uninstall
+make uninstall
 ```
 
-想先预览，用 `python3 install.py uninstall --dry-run`。
+想先预览卸载会改哪些地方，先运行 `make build`，再运行 `target/release/rxr-core install uninstall --dry-run`。
 
-- 只删安装时加上的东西：复制过去的文件、`~/.zshrc` 里那一行、rxr 自己的 hook handler 和 opencode 的 `plugin` 条目，以及 rxr 自己的文件（Copilot CLI 的 `hooks/rxr.json`、Pi 的 `extensions/rxr.ts`、opencode 的 `plugins/rxr/tui.ts`）。由安装新建、删完变空的配置文件和目录也会一并删掉。
+- `make uninstall` 会删掉安装时复制过去的三个运行文件、`~/.zshrc` 里那一行、rxr 自己的 hook handler 和 opencode 的 `plugin` 条目，以及 rxr 自己的文件（Copilot CLI 的 `hooks/rxr.json`、Pi 的 `extensions/rxr.ts`、opencode 的 `plugins/rxr/tui.ts`）。由安装新建、删完变空的配置文件和目录也会一并删掉。
 - 卸载时，rxr 会检查 Claude Code、zsh、Copilot CLI、Pi 和 opencode 的当前目录及安装清单记录的旧目录。修改 `CLAUDE_CONFIG_DIR` 或 `ZDOTDIR` 后，请在新环境中重新运行 `rxr setup` 或 `make install`。对 0.1.2 之前的安装，只有安装器当时新建了 `settings.json` 或 `.zshrc`，才能从旧清单找回对应目录。若原文件早已存在且旧目录未被记录，请检查其中是否还留有 rxr 条目。
 - 安装清单无法读取或格式错误时，安装、设置和卸载会停止，修复清单后可重试。卸载会跳过并列出其他工具写入的同名文件。安装前已有的 opencode `plugin` 列表即使清空也会保留。
 - 某个配置文件清理不了（比如不是合法的 JSON）时，卸载会列出它、保留复制过去的文件并以失败退出。自己删掉其中 rxr 的条目，再运行一次卸载。
@@ -265,6 +261,8 @@ make uninstall        # 或者：python3 install.py uninstall
 - 设置文件 `~/.config/rxr/config` 是你自己的，卸载不会动它，并会在输出里说明。
 
 ## 参与贡献
+
+`make test` 会用 `cargo test --release --locked` 跑 Rust 单元测试，再用 Python 3.9+ 跑黑盒测试。重启测试用 `tmux`，插件测试用 Node.js。
 
 欢迎反馈 bug、提交修复，或为更多 agent CLI 添加支持，详见 [CONTRIBUTING.md](CONTRIBUTING.md)（英文）。
 

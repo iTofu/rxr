@@ -1,6 +1,6 @@
 """Real shell lifetime locks and concurrent replacement of PID markers."""
 import fcntl
-import importlib.util
+import json
 import os
 from pathlib import Path
 import select
@@ -8,14 +8,7 @@ import stat
 import subprocess
 import sys
 import unittest
-from unittest import mock
-
-from helpers import BLOCK_A, BLOCK_B, DEAD, REPO, Sandbox
-
-
-spec = importlib.util.spec_from_file_location('rxr_owners', Path(REPO) / 'src/rxr_owners.py')
-owners = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(owners)
+from helpers import BLOCK_A, BLOCK_B, DEAD, SID_A, Sandbox, row
 
 SOURCE = 'source "$RXR_ZSH"'
 WAIT = 'print -r -- $$; read -r'
@@ -27,9 +20,43 @@ class Owners(unittest.TestCase):
         self.addCleanup(self.sb.cleanup)
         self.state = Path(self.sb.state)
         self.env = dict(self.sb.env, REX_BLOCK=BLOCK_A, RXR_ZSH=self.sb.zsh_src)
+        self.sb.fake('ps', '''#!/bin/sh
+case "$2" in
+    ppid=,comm=)
+        if [ "$4" = "$CLIENT" ]; then echo "$OWNER /bin/codex"; else echo "1 /bin/zsh"; fi ;;
+    pid=,tty=,args=) echo "$CLIENT ttys001 /bin/codex" ;;
+    pid=,tty=,lstart=) echo "$CLIENT ttys001 start1" ;;
+esac
+''')
 
     def marker(self, pid):
         return self.state / ('.shell-%d' % pid)
+
+    def gc(self):
+        self.assertEqual(self.sb.core('gc'), (0, '', ''))
+
+    def owner(self, pid):
+        """A legacy row in B distinguishes an absent marker from a rejected one."""
+        old = Path(self.sb.path())
+        before = old.read_bytes() if old.exists() else None
+        self.sb.write_records([row('1.1', 9_999_999_999, spid=pid)], BLOCK_B)
+        payload = json.dumps({'session_id': SID_A, 'cwd': self.sb.home})
+        env = dict(CLIENT=str(os.getpid()), OWNER=str(pid))
+        self.assertEqual(self.sb.core('hook', 'codex', 'start', stdin=payload, env=env), (0, '', ''))
+        hits = [b for b in (BLOCK_A, BLOCK_B) if Path(self.sb.path(b)).exists()
+                for r in self.sb.read_rows(b) if r[6] == SID_A]
+        if before is None:
+            old.unlink(missing_ok=True)
+        else:
+            old.write_bytes(before)
+        Path(self.sb.path(BLOCK_B)).unlink()
+        if hits == [BLOCK_B]:
+            return None
+        if not hits:
+            return '', ''
+        self.assertEqual(hits, [BLOCK_A])
+        info = self.marker(pid).stat()
+        return BLOCK_A, f'{info.st_dev}.{info.st_ino}.{info.st_mtime_ns}'
 
     def start(self, script=SOURCE):
         proc = subprocess.Popen(['/bin/zsh', '-fic', script + '\n' + WAIT], cwd=self.sb.home,
@@ -76,20 +103,20 @@ exec /bin/zsh -fic '{SOURCE}; {WAIT}'
         self.assertEqual(list(self.state.iterdir()), [marker])
         self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
         self.assertEqual(marker.read_bytes(), (BLOCK_A + '\n').encode())
-        first = owners.shell_owner(self.state, pid)
+        first = self.owner(pid)
         self.assertEqual(first[0], BLOCK_A)
         self.assertTrue(first[1])
         self.assertEqual(self.ready(proc, advance=True), pid)
-        self.assertEqual(owners.shell_owner(self.state, str(pid)), first)
+        self.assertEqual(self.owner(pid), first)
         self.assertEqual(self.ready(proc, advance=True), pid)
-        second = owners.shell_owner(self.state, pid)
+        second = self.owner(pid)
         self.assertEqual(second[0], BLOCK_A)
         self.assertNotEqual(first[1], second[1])
         self.assertEqual(proc.communicate('\n', timeout=5), ('', ''))
         self.assertEqual(proc.returncode, 0)
-        self.assertEqual(owners.shell_owner(self.state, pid), ('', ''))
-        owners.clean_owners(self.state)
-        self.assertIsNone(owners.shell_owner(self.state, pid))
+        self.assertEqual(self.owner(pid), ('', ''))
+        self.gc()
+        self.assertIsNone(self.owner(pid))
 
     def test_exec_releases_lock_and_closes_descriptor_even_while_pid_lives(self):
         self.env['PYTHON'] = sys.executable
@@ -109,8 +136,8 @@ input()
 ' "$_rxr_dir/.shell-$$"
 ''')
         self.assertEqual(self.ready(proc), proc.pid)
-        self.assertEqual(owners.shell_owner(self.state, proc.pid), ('', ''))
-        owners.clean_owners(self.state)
+        self.assertEqual(self.owner(proc.pid), ('', ''))
+        self.gc()
         self.assertFalse(self.marker(proc.pid).exists())
 
     def test_nested_shell_merges_away_parents_only_history_row(self):
@@ -119,17 +146,17 @@ input()
         child = self.ready(proc)
         self.assertNotEqual(child, proc.pid)
         self.assertEqual([row[7] for row in self.sb.read_rows()], [str(child)])
-        parent = owners.shell_owner(self.state, proc.pid)
+        parent = self.owner(proc.pid)
         self.assertEqual(parent[0], BLOCK_A)
-        self.assertEqual(owners.shell_owner(self.state, child)[0], BLOCK_A)
+        self.assertEqual(self.owner(child)[0], BLOCK_A)
         self.assertEqual(self.ready(proc, advance=True), proc.pid)
-        owners.clean_owners(self.state)
-        self.assertEqual(owners.shell_owner(self.state, proc.pid), parent)
-        self.assertIsNone(owners.shell_owner(self.state, child))
+        self.gc()
+        self.assertEqual(self.owner(proc.pid), parent)
+        self.assertIsNone(self.owner(child))
 
     def test_guards_and_missing_state(self):
-        self.assertIsNone(owners.shell_owner(self.state, DEAD))
-        owners.clean_owners(self.state)
+        self.gc()
+        self.assertFalse(self.state.exists())
         for flags, block, extra in [('-fc', BLOCK_A, {}), ('-fic', None, {}),
                                     ('-fic', 'block:../bad', {}), ('-fic', BLOCK_A, {'TMUX': 'x'}),
                                     ('-fic', BLOCK_A, {'STY': 'x'})]:
@@ -172,35 +199,48 @@ print -r -- ${+functions[_rxr_preexec]} ${+functions[rxr]}
         proc = self.start()
         pid = self.ready(proc)
         marker = self.marker(pid)
-        with mock.patch.object(fcntl, 'fcntl', side_effect=OSError):
-            self.assertEqual(owners.shell_owner(self.state, pid), ('', ''))
         marker.chmod(0o644)
-        self.assertEqual(owners.shell_owner(self.state, pid), ('', ''))
+        self.assertEqual(self.owner(pid), ('', ''))
         marker.chmod(0o600)
         marker.write_bytes(b'block:../bad\n')
-        self.assertEqual(owners.shell_owner(self.state, pid), ('', ''))
+        self.assertEqual(self.owner(pid), ('', ''))
         marker.write_bytes((BLOCK_A + '\n').encode())
+        os.link(marker, self.state / 'alias')
+        self.assertEqual(self.owner(pid), ('', ''))
+        (self.state / 'alias').unlink()
         marker.rename(self.marker(DEAD))
         marker.symlink_to(self.marker(DEAD))
-        self.assertEqual(owners.shell_owner(self.state, pid), ('', ''))
-        self.assertEqual(owners.shell_owner(self.state, DEAD), ('', ''))
-        owners.clean_owners(self.state)
+        self.assertEqual(self.owner(pid), ('', ''))
+        self.assertEqual(self.owner(DEAD), ('', ''))
+        self.gc()
         self.assertTrue(marker.is_symlink())
         self.assertTrue(self.marker(DEAD).exists())
 
-    def test_replacement_during_lookup_cannot_return_old_generation_or_legacy(self):
+    def test_replaced_marker_invalidates_the_original_pending_generation(self):
         proc = self.start(f"{SOURCE}; {WAIT}; exec /bin/zsh -fic '{SOURCE}; {WAIT}'")
         pid = self.ready(proc)
-        get_lock = fcntl.fcntl
-
-        def replace_after_query(*args):
-            result = get_lock(*args)
-            self.assertEqual(self.ready(proc, advance=True), pid)
-            return result
-
-        with mock.patch.object(fcntl, 'fcntl', replace_after_query):
-            self.assertEqual(owners.shell_owner(self.state, pid), ('', ''))
-        self.assertEqual(owners.shell_owner(self.state, pid)[0], BLOCK_A)
+        generation = self.owner(pid)[1]
+        client = os.getpid()
+        candidate = dict(block=BLOCK_A, shell=pid, generation=generation, pid=client,
+                         process='ttys001 start1',
+                         snapshot='4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945')
+        directory = self.state / '.pending'
+        directory.mkdir(exist_ok=True)
+        path = directory / f'42-{SID_A}.json'
+        self.sb.fake('lsof', f'#!/bin/sh\necho p{client}\necho "n$HOME"\n')
+        report = dict(owner=dict(pid=client, name='codex'), program='codex', chosen=True,
+                      command=['codex', 'resume', SID_A])
+        self.sb.fake('rex', "#!/bin/sh\necho '%s'\n" % json.dumps(dict(records=[report])))
+        self.assertEqual(self.ready(proc, advance=True), pid)
+        for expected in (False, True):
+            path.write_text(json.dumps(dict(cwd=self.sb.home, candidates=[candidate])))
+            env = dict(CLIENT=str(client), OWNER=str(pid))
+            self.assertEqual(self.sb.core('ui', env=env)[0], 0)
+            self.assertEqual(path.exists(), not expected)
+            self.assertEqual(Path(self.sb.path()).exists(), expected)
+            if not expected:
+                candidate['generation'] = self.owner(pid)[1]
+                self.assertNotEqual(candidate['generation'], generation)
 
     def test_cleanup_opened_old_inode_before_shell_published(self):
         self.state.mkdir(parents=True)
@@ -208,15 +248,12 @@ print -r -- ${+functions[_rxr_preexec]} ${+functions[rxr]}
         pid = self.ready(proc)
         marker = self.marker(pid)
         marker.touch(mode=0o600)
-        lock = fcntl.lockf
-
-        def publish_before_lock(*args):
+        with marker.open('r+b') as old:
             self.assertEqual(self.ready(proc, advance=True), pid)
-            return lock(*args)
-
-        with mock.patch.object(fcntl, 'lockf', publish_before_lock):
-            owners.clean_owners(self.state)
-        self.assertEqual(owners.shell_owner(self.state, pid)[0], BLOCK_A)
+            self.assertFalse(os.path.samestat(os.fstat(old.fileno()), marker.stat()))
+            fcntl.lockf(old, fcntl.LOCK_EX | fcntl.LOCK_NB, 1)
+            self.gc()
+        self.assertEqual(self.owner(pid)[0], BLOCK_A)
 
     def test_both_inodes_locked_at_rename(self):
         self.state.mkdir(parents=True)
@@ -233,15 +270,16 @@ zf_mv() {{
         marker.touch(mode=0o600)
         marker.write_text(BLOCK_B + '\n')
         self.assertEqual(self.ready(proc, advance=True), pid)
-        self.assertEqual(owners.shell_owner(self.state, pid), ('', ''))
-        owners.clean_owners(self.state)
+        self.assertEqual(self.owner(pid), ('', ''))
+        self.gc()
         self.assertEqual(marker.read_text(), BLOCK_B + '\n')
         tmp, = self.state.glob(marker.name + '.*.tmp')
         with tmp.open('rb') as stream:
-            self.assertTrue(owners._owned(stream.fileno(), str(pid)))
+            with self.assertRaises(BlockingIOError):
+                fcntl.lockf(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
             self.assertEqual(self.ready(proc, advance=True), pid)
             self.assertTrue(os.path.samestat(os.fstat(stream.fileno()), marker.stat()))
-        self.assertEqual(owners.shell_owner(self.state, pid)[0], BLOCK_A)
+        self.assertEqual(self.owner(pid)[0], BLOCK_A)
 
 
 if __name__ == '__main__':

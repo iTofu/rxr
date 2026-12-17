@@ -3,7 +3,7 @@
 # RXR_DEMO_DIR defaults to a fresh /tmp/rxr-demo.XXXXXX; a directory you name must not hold a
 # previous render. vhs runs with a stripped environment: fake HOME / ZDOTDIR, no REX_BLOCK. The
 # demo world is kept in $RXR_DEMO_DIR/root for inspection; stand-ins are reaped on exit. The rxr
-# in frame is this checkout's src/rxr.zsh and src/rxr-core, not an installed copy.
+# in frame is this checkout's src/rxr.zsh and target/release/rxr-core, not an installed copy.
 #
 # Needs (macOS, Homebrew):
 #   vhs 0.12+ (with its ttyd and ffmpeg)   brew install vhs
@@ -44,6 +44,7 @@ for f in "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/zsh-syntax-highlighting
   [ -r "$f" ] && { ZSH_HIGHLIGHT=$f; break; }
 done
 [ -n "$ZSH_HIGHLIGHT" ] || { echo 'render.sh: zsh-syntax-highlighting not found (brew install zsh-syntax-highlighting)' >&2; exit 1; }
+make build
 R=${RXR_DEMO_DIR:-$(mktemp -d /tmp/rxr-demo.XXXXXX)}
 DEMO_ROOT=$R/root
 OUT=$R/out/rxr

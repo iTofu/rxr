@@ -2,7 +2,7 @@
 
 `rxr.gif` at the top of the README is rendered from this directory. It shows one pane: an agent is working, the Rex server restarts (simulated), the new shell shows what was running and fills in the resume command, Enter brings the session back, and plain `rxr` lists the pane's history. It loops.
 
-Everything in frame is fake data produced by the real `src/rxr.zsh` and `src/rxr-core` of this checkout, not an installed rxr. The agents are labelled stand-ins (`demo.py`), `rex` is a stub, and every shell runs under `env -i` with HOME and the XDG dirs inside the work dir, so your own shell config, agents and Rex are never touched.
+Everything in frame is fake data produced by the real `src/rxr.zsh` and `target/release/rxr-core` of this checkout, not an installed rxr. The agents are labelled stand-ins (`demo.py`), `rex` is a stub, and every shell runs under `env -i` with HOME and the XDG dirs inside the work dir, so your own shell config, agents and Rex are never touched.
 
 | File | What it does |
 | --- | --- |
@@ -12,6 +12,8 @@ Everything in frame is fake data produced by the real `src/rxr.zsh` and `src/rxr
 | `keycap.py` | Draws the Enter keycap over the frame where Enter is pressed |
 
 ## Prerequisites
+
+The render script calls `make build` using the [source build tools](../../CONTRIBUTING.md).
 
 macOS with Homebrew:
 

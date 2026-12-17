@@ -17,6 +17,9 @@ CLAUDE.local.md
 __pycache__/
 *.pyc
 
+# Rust
+/target/
+
 # Editor / OS
 .vscode/
 .DS_Store

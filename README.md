@@ -14,7 +14,7 @@ Works alongside [Rex's built-in restore](https://www.superlogical.com/rex/docs/f
 brew install iTofu/tap/rxr
 rxr setup   # preview first with: rxr setup --dry-run
 ```
-*Requires **zsh** in Rex panes, Python 3.9+, and `rex` on `PATH` (tested on macOS; Linux should work, less tested). [Full install](#install) · [Uninstall](#uninstall)*
+*Requires **zsh** in Rex panes and `rex` on `PATH`. Tested on macOS, less so on Linux. [Full install](#install) · [Uninstall](#uninstall)*
 
 ## What it looks like
 
@@ -90,8 +90,8 @@ The command's first word decides, so `npx opencode` counts as a plain command. A
 
 - [Rex](https://www.superlogical.com/rex/docs/installation), with the `rex` CLI on `PATH`. rxr uses it for pane names in `rxr -a` and for the daily cleanup of closed panes.
 - zsh as the shell in your Rex panes.
-- Python 3.9 or newer. The installer refuses older versions. The Homebrew formula uses macOS's `/usr/bin/python3` (Homebrew's Python on Linux).
 - `ps` and `lsof` (used to check whether a session is still running).
+- Building from source requires Rust 1.80+ with Cargo, `make` and a C compiler for the bundled SQLite. Only the black-box tests need Python.
 - Tested on macOS. Linux should work but has had less testing.
 - For agent sessions, any of the supported agents. rxr adds a hook to each agent's own config:
 
@@ -131,37 +131,33 @@ brew install iTofu/tap/rxr
 rxr setup
 ```
 
-Homebrew can't write to your home directory, so `rxr setup` adds the `~/.zshrc` line and the hook entries. It does what the installer below does, except copying the scripts: they stay where Homebrew put them, and everything it writes points at `$(brew --prefix)/opt/rxr/libexec/`, a path that stays the same from one version to the next. Preview it with `rxr setup --dry-run`. Running it again changes nothing. Open a new shell in a Rex pane to start recording.
+Homebrew keeps the runtime files under `$(brew --prefix)/opt/rxr/libexec/`. `rxr setup` adds the `~/.zshrc` line and configures the installed agents using that stable path. It copies the Pi extension and the opencode 2.x plugin into the agents' own directories. Preview the changes with `rxr setup --dry-run`. Running it again changes nothing. Open a new shell in a Rex pane to start recording.
 
 > **Coming from `make install`?** Run `make uninstall` in the clone first, then open a new shell (or type `command rxr setup` above): the `rxr` function an open shell already loaded belongs to the old install and doesn't know `setup`. Use one install method at a time. Both keep their record of what they wrote in the same file, so either one's uninstall also takes out the hooks and the `~/.zshrc` line the other wrote.
 
 ### From a clone
 
-If you'd rather not add a tap:
+In v0.3.0, the core and installer share one native Rust executable, `rxr-core`. It includes SQLite for read-only checks of opencode sessions.
 
 ```sh
 git clone https://github.com/iTofu/rxr
 cd rxr
-make install          # or: python3 install.py
+make install
 ```
 
-Preview the changes first with `make dry-run` (`python3 install.py --dry-run`).
+`make install` runs `cargo build --release --locked`, then calls `target/release/rxr-core install`. To preview the changes first, run `make dry-run`. It also builds `rxr-core` and passes `--dry-run` to the installer.
 
-The installer:
-
-- copies `rxr-core`, its adjacent Python modules, `rxr.zsh` and the opencode 1.x plugin `rxr-opencode.ts` to `~/.local/share/rxr/` (`$XDG_DATA_HOME/rxr`);
-- appends one line ending in `# rxr` to `~/.zshrc` (`$ZDOTDIR/.zshrc` when `ZDOTDIR` is set, in the environment or by `~/.zshenv`). It sources `rxr.zsh` in interactive shells inside a Rex pane;
-- adds the hook entries listed above. For Claude Code and Codex it adds only its own handlers; yours stay as they are, even in the same group. For Antigravity CLI it adds a group of its own named `rxr`. For opencode it writes `plugins/rxr/tui.ts` (auto-discovered by 2.x, without touching `cli.json`) and appends one entry to `tui.json(c)` `plugin` (keeping your plugins' order; skipped when `cli.json` exists and neither `tui.json` nor `tui.jsonc` does). Copilot CLI's hook file, Pi's extension and opencode's `plugins/rxr/tui.ts` are files of rxr's own, written whole (with the path of the installed `rxr-core` in them). A file of that name that rxr did not write is left alone.
+- The installer copies `rxr-core`, `rxr.zsh` and the opencode 1.x plugin `rxr-opencode.ts` to `~/.local/share/rxr/` (`$XDG_DATA_HOME/rxr`).
+- It appends one line ending in `# rxr` to `~/.zshrc` (`$ZDOTDIR/.zshrc` when `ZDOTDIR` is set in the environment or by `~/.zshenv`). The line sources `rxr.zsh` in interactive shells inside a Rex pane.
+- It adds the hook entries listed above. For Claude Code and Codex it adds only its own handlers. Yours stay as they are, even in the same group. For Antigravity CLI it adds a group of its own named `rxr`. For opencode it writes `plugins/rxr/tui.ts` (auto-discovered by 2.x, without touching `cli.json`) and appends one entry to the `plugin` list in `tui.json(c)`, keeping your plugins' order. It skips creating `tui.json` when `cli.json` exists and neither `tui.json` nor `tui.jsonc` does. Copilot CLI's hook file, Pi's extension and opencode's `plugins/rxr/tui.ts` are files of rxr's own, written whole (with the path of the installed `rxr-core` in them). A file of that name that rxr did not write is left alone.
 
 It is safe to run again. Before changing a config file it copies it to `~/.local/state/rxr/.backups/` and prints the copy's path. A JSON file it changes is written back with two-space indentation; its keys and values, and their order, stay as they were. Its output names files and keys, never their content. A config file that is not valid JSON, or not shaped as expected, is left untouched.
-
-The installed `rxr-core` names its Python in its first line: the interpreter that runs the installer, or the one you pass with `make install PYTHON=/usr/bin/python3` (`python3 install.py --python /usr/bin/python3`). The path is used as written, without following symlinks. Hooks run in your project's directory, where `python3` may be a version manager's shim pointing at a version that is not installed; a pinned interpreter keeps them working there.
 
 Open a new shell in a Rex pane to start recording.
 
 ### Upgrade
 
-For Homebrew, run `rxr setup` after upgrading to refresh the hooks and plugins.
+After a Homebrew upgrade, run `rxr setup` to refresh the hooks and the copies of the Pi extension and opencode 2.x plugin.
 
 ```sh
 brew upgrade rxr && rxr setup
@@ -175,7 +171,7 @@ For a source install, run these commands in your clone.
 git pull && make install
 ```
 
-If you pinned Python, pass the same `PYTHON=` value to `make install` again. The default is the `python3` running the installer.
+`make install` upgrades a source install in place, even from the Python version. It replaces `rxr-core` at the same path and removes the old Python modules. Your pane history, pending Codex records, settings and backups stay where they are.
 
 Open a new shell in Rex to load the updated zsh hooks. Existing shells pick up the new `rxr-core` on the next call. Restart Pi and opencode to load their updated plugins.
 
@@ -247,17 +243,17 @@ rxr setup --remove
 brew uninstall rxr
 ```
 
-`rxr setup --remove` takes out what `rxr setup` added, the same way as below, and leaves the scripts for `brew uninstall`. Preview it with `rxr setup --remove --dry-run`.
+`rxr setup --remove` takes out what `rxr setup` added, the same way as below, and leaves the runtime files for `brew uninstall`. Preview it with `rxr setup --remove --dry-run`.
 
 From a clone:
 
 ```sh
-make uninstall        # or: python3 install.py uninstall
+make uninstall
 ```
 
-Preview it with `python3 install.py uninstall --dry-run`.
+To preview removal, run `make build` followed by `target/release/rxr-core install uninstall --dry-run`.
 
-- It removes only what the installer added: the scripts, the `~/.zshrc` line, rxr's own hook handlers and opencode `plugin` entry, and rxr's own files (Copilot CLI's `hooks/rxr.json`, Pi's `extensions/rxr.ts`, opencode's `plugins/rxr/tui.ts`). A config file or directory the installer created and that is now empty is deleted.
+- `make uninstall` removes the three runtime files, the `~/.zshrc` line, rxr's own hook handlers and opencode `plugin` entry, and rxr's own files (Copilot CLI's `hooks/rxr.json`, Pi's `extensions/rxr.ts`, opencode's `plugins/rxr/tui.ts`). A config file or directory the installer created and that is now empty is deleted.
 - Uninstall checks the current directories and those saved in the install manifest for Claude Code, zsh, Copilot CLI, Pi and opencode. After changing `CLAUDE_CONFIG_DIR` or `ZDOTDIR`, rerun `rxr setup` or `make install` in the new environment. For installs before 0.1.2, rxr can recover an old Claude or zsh directory from the manifest only if it created `settings.json` or `.zshrc` there. Check pre-existing files in unrecorded directories for leftover rxr entries.
 - An unreadable or invalid install manifest stops setup, installation and removal until repaired. Uninstall leaves files owned by others in place and reports them. It preserves a pre-existing opencode `plugin` list even if it ends up empty.
 - If a config file can't be cleaned (for example, it is not valid JSON), uninstall names it, keeps the copied files and exits with an error. Remove rxr's entries from it yourself and run uninstall again.
@@ -265,6 +261,8 @@ Preview it with `python3 install.py uninstall --dry-run`.
 - Your settings file `~/.config/rxr/config` is never touched; uninstall says so.
 
 ## Contributing
+
+`make test` runs the Rust unit tests with `cargo test --release --locked` and the black-box tests with Python 3.9+. The restart tests use `tmux` and the plugin tests use Node.js.
 
 Bug reports, fixes, and support for more agent CLIs are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 

@@ -1,15 +1,16 @@
 """rxr.zsh without a terminal: preexec / finish write the record the way rxr-core reads it."""
+import fcntl
+import filecmp
 import os
 import pty
 import select
 import signal
 import stat
 import subprocess
-import sys
 import time
 import unittest
 
-from helpers import ANSI, BLOCK_A, DEAD, SID_A, SID_C, Sandbox, load_core, row
+from helpers import ANSI, BLOCK_A, CORE, DEAD, SID_A, SID_C, Sandbox, row
 
 OC = 'ses_0123456789abABCDEFGHIJKLMN'  # an opencode session id
 
@@ -132,11 +133,16 @@ class Zsh(unittest.TestCase):
             self.assertEqual(out.strip(), '0', block)
         self.assertFalse(os.path.exists(self.sb.state))
 
-    def test_runs_the_core_pinned_to_the_test_python(self):
-        rc, out, err = self.zsh('source "$RXR_ZSH"; print -r -- $_rxr_bin')
-        self.assertEqual(out.strip(), self.sb.core_bin)
-        with open(self.sb.core_bin) as f:
-            self.assertEqual(f.readline(), '#!%s -IB\n' % sys.executable)
+    def test_runs_the_built_core_next_to_the_shell_script(self):
+        self.assertTrue(filecmp.cmp(CORE, self.sb.core_bin, shallow=False))
+        rc, version, err = self.sb.core('version')
+        self.assertEqual(rc, 0, err)
+        self.assertRegex(version, r'^rxr \d+\.\d+\.\d+')
+        self.sb.fake('rxr-core', '#!/bin/sh\nexit 42\n')
+        rc, out, err = self.zsh('source "$RXR_ZSH"; print -r -- $_rxr_bin; rxr --version',
+                                env={'PATH': self.sb.bin})
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, self.sb.core_bin + '\n' + version)
 
     def test_core_keeps_the_name_of_a_symlinked_dir(self):
         """Sourced through Homebrew's opt/rxr symlink, rxr-core is named through it too:
@@ -174,7 +180,6 @@ print -r -- "$f[4]|$f[5]"
         self.assertNotIn(b'abc123', self.sb.read_bytes())
 
     def test_masking_agrees_with_rxr_core(self):
-        core = load_core(self.sb)
         samples = ['ls -la', 'git log --oneline', 'claude --resume ' + SID_A, 'rxr resume ' + SID_A,
                    'export API_TOKEN=abc123', 'FOO=1 curl -u a:b https://x/' + 'A' * 24,
                    'mysql --password=hunter2', 'echo PassWord', 'ssh-add ~/.ssh/id', 'echo ' + 'b' * 19,
@@ -196,34 +201,54 @@ done
         self.assertEqual(rc, 0, err)
         stored = out.splitlines()
         self.assertEqual(len(stored), len(samples), err)
+        # Feed the original, unmasked text to the full-width command field of
+        # an agent banner. A known ID prevents native resume detection.
+        self.sb.transcript(SID_C)
         for cmd, got in zip(samples, stored):
-            hidden = core.mask(cmd) != cmd
-            want = core.words_of(cmd)[0].rsplit('/', 1)[-1] + ' [hidden]' if hidden else cmd
-            self.assertEqual(got, want, cmd)
+            with self.subTest(cmd=cmd):
+                self.sb.write_records([row('777.1', 100, kind='claude', sid=SID_C, state='unk', cmd=cmd)])
+                rc, out, err = self.sb.core('boot')
+                self.assertEqual((rc, out), (0, ''), err)
+                fields = [line.split(None, 1)[1] for line in err.splitlines() if line.startswith('  command ')]
+                self.assertEqual(len(fields), 1, err)
+                shown = fields[0]
+                if shown.endswith(' [arguments hidden]'):
+                    self.assertEqual(got, shown.removesuffix(' [arguments hidden]') + ' [hidden]')
+                else:
+                    self.assertEqual(shown, cmd.split('  # ', 1)[-1])
+                    self.assertEqual(got, cmd)
 
     def test_finish_waits_for_the_lock_rxr_core_holds(self):
         """rxr-core holds the pane's lock for a load, change and save; precmd's finish waits
         for it instead of writing in between and having its exit status undone."""
         import threading
+        # Let the Rust writer create the lock, then hold the same POSIX lock
+        # across a controlled read/write interval while the shell finishes.
+        self.sb.transcript(SID_A)
+        self.sb.write_records([row('h5.1', 101, kind='claude', sid=SID_A, state='run')])
+        rc, out, err = self.sb.core('boot')
+        self.assertEqual(rc, 0, err)
+        self.assertIn('H\trxr resume ' + SID_A, out)
+        lock = os.path.join(self.sb.state, '.lock-' + BLOCK_A[6:])
         self.sb.write_records([row('777.1', 100, state='run', spid=777, cmd='make')])
-        core = load_core(self.sb)
-        path = self.sb.path()
         done = []
         script = 'source "$RXR_ZSH"; _rxr_finish 777.1 2'
-        with core.locked(core.lock_file(path)):
-            entries = core.load(path)
+        with open(lock, 'r+b') as guard:
+            fcntl.lockf(guard, fcntl.LOCK_EX)
+            entries = self.sb.read_bytes().decode().splitlines()
             th = threading.Thread(target=lambda: done.append(self.zsh(script)))
             th.start()
             time.sleep(0.5)  # zsh waits meanwhile
             self.assertEqual(done, [], 'still waiting for the lock')
-            entries.append(dict(entries[0], key='h5.1', t0='101', t1='101', kind='pi', sid=SID_A, apid='5'))
-            core.save(path, entries)
+            entries.append(row('h5.1', 101, kind='pi', sid=SID_A, state='run', spid=777, apid=5, cmd='make', n=1))
+            self.sb.write_records(entries)
         th.join(10)
+        self.assertFalse(th.is_alive())
         self.assertEqual(done[0][0], 0, done[0][2])
         rows = self.sb.read_rows()
         self.assertEqual([(r[0], r[3], r[4]) for r in rows], [('777.1', 'exit', '2'), ('h5.1', 'run', '0')],
                          'both changes are there')
-        self.assertEqual(stat.S_IMODE(os.stat(core.lock_file(path)).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(lock).st_mode), 0o600)
 
     def test_a_stuck_lock_does_not_hang_the_prompt(self):
         self.sb.write_records([row('777.1', 100, state='run', spid=777, cmd='make')])
@@ -382,8 +407,12 @@ eval -- "$buf"
         rc, out, err = self.zsh(RUN, 'copilot --resume=' + SID_A, '0')
         r = self.sb.read_rows()[0]
         self.assertEqual((r[5], r[6]), ('copilot', '-'), 'the shell names it after the program')
-        e = load_core(self.sb).load(self.sb.path())[0]
-        self.assertEqual((e['kind'], e['sid']), ('copilot', SID_A), 'rxr-core reads the id off the line')
+        line = 'rxr resume %s  # copilot --resume=%s' % (SID_A, SID_A)
+        rc, out, err = self.sb.core('ui', '1')
+        self.assertEqual((rc, out), (0, 'Z\t' + line + '\n'), err)
+        self.assertIn('Copilot CLI', err)
+        rc, out, err = self.zsh('source "$RXR_ZSH"; setopt interactivecomments; rxr 1; read -z buf; print -r -- "$buf"')
+        self.assertEqual((rc, out), (0, line + '\n'), err)
 
     def test_config_through_the_rxr_function(self):
         script = ('source "$RXR_ZSH"; rxr config set lang zh; print -r -- set=$?; rxr config get lang; '
@@ -699,7 +728,7 @@ esac
         self.assert_quiet()
 
 
-# A .zshrc with `setopt nounset` before the line install.py adds: an unset parameter read at
+# A .zshrc with `setopt nounset` before the line the installer adds: an unset parameter read at
 # source time aborts the rest of rxr.zsh, and the pane goes unrecorded.
 HOOKS = 'print -r -- "HOOKS=[${(j:,:)precmd_functions}|${(j:,:)preexec_functions}]"\n'
 

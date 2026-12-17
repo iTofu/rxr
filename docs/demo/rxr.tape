@@ -1,5 +1,5 @@
 # rxr README demo (docs/demo/rxr.gif). Rendered by render.sh, which fills in @OUT@ / @SHOTS@ and strips the environment (no REX_BLOCK, no rc files, fake HOME).
-# Everything in frame is fake data produced by the real src/rxr.zsh and src/rxr-core;
+# Everything in frame is fake data produced by the real src/rxr.zsh and target/release/rxr-core;
 # see demo.py for the isolation rules.
 
 Output "@OUT@.gif"

@@ -1,18 +1,16 @@
 """rxr-core, file level: records, merging, ordering, banner, seconds, i18n, resume, gc."""
-import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
-import tempfile
+from pathlib import Path
 import time
 import unittest
-from unittest import mock
 
-from helpers import (BLOCK_A, BLOCK_B, CORE, DEAD, NOWHERE, REAL_HOME, SID_A, SID_B, SID_C, TIME_RE,
-                     Sandbox, epoch, load_core, row, stand_in, write_json)
+from helpers import (BLOCK_A, BLOCK_B, DEAD, NOWHERE, REAL_HOME, SID_A, SID_B, SID_C, TIME_RE,
+                     Sandbox, epoch, row, stand_in, write_json)
 
 T1, T2, T3, T4, T5 = (epoch('10:00:%02d' % s) for s in (1, 2, 3, 4, 5))
 
@@ -35,12 +33,15 @@ class Base(unittest.TestCase):
 
 class Records(Base):
     def test_reused_agent_pid_keeps_the_previous_shells_session(self):
-        core = load_core(self.sb)
+        self.sb.fake('ps', '#!/bin/sh\ncase "$4" in\n'
+                           '  601) echo "502 /bin/pi" ;;\n'
+                           '  502) echo "1 /bin/zsh" ;;\n'
+                           '  *) echo "601 /bin/sh" ;;\nesac\n')
         self.sb.write_records([
             row('501.1', T1, kind='pi', sid=SID_A, state='run', spid=501, apid=601, cmd='pi'),
             row('502.2', T2, kind='pi', state='run', spid=502, cmd='pi'),
         ])
-        core.record_start(self.sb.path(), 'pi', SID_B, 601, 502, '/w', '-')
+        self.sb.core('hook', 'pi', 'start', stdin=json.dumps(dict(session_id=SID_B, cwd='/w')))
         self.assertEqual([(r[0], r[6]) for r in self.sb.read_rows()], [('501.1', SID_A), ('502.2', SID_B)])
 
     def test_old_13_column_rows_read_as_once(self):
@@ -162,57 +163,37 @@ class Records(Base):
         self.assertEqual((rc, out), (0, ''))
         self.assertFalse(os.path.exists(self.sb.path()))
 
+    def claude_hook(self, block=BLOCK_A, **env):
+        self.sb.fake('ps', '#!/bin/sh\ncase "$4" in\n'
+                           '  4242) echo "777 /x/claude" ;;\n'
+                           '  777) echo "1 /bin/zsh" ;;\n'
+                           '  *) echo "4242 /bin/sh" ;;\nesac\n')
+        write_json(os.path.join(self.sb.home, '.claude/sessions/4242.json'),
+                   dict(sessionId=SID_A, kind='interactive', entrypoint='cli', cwd='/tmp'))
+        rc, _, err = self.sb.core('hook', 'claude', 'start', block=block,
+                                  stdin=json.dumps(dict(session_id=SID_A)), env=env)
+        self.assertEqual(rc, 0, err)
+
     def test_hook_inside_tmux_or_screen_records_nothing(self):
-        core = load_core(self.sb)
-        core.STATE, core.CLAUDE = self.sb.state, os.path.join(self.sb.home, '.claude')
-        apid = 4242
-        write_json(os.path.join(core.CLAUDE, 'sessions', '%d.json' % apid),
-                   {'sessionId': SID_A, 'kind': 'interactive', 'entrypoint': 'cli', 'cwd': '/tmp'})
-        chain = [(apid, 'claude', '/x/claude'), (777, 'zsh', '/bin/zsh')]
-
-        def hook(**env):
-            with mock.patch.object(core, 'ancestors', return_value=chain), \
-                    mock.patch.object(core.sys, 'stdin', io.StringIO(json.dumps({'session_id': SID_A}))), \
-                    mock.patch.dict(os.environ, dict({'REX_BLOCK': BLOCK_A}, **env)):
-                for k in ('TMUX', 'STY'):
-                    if not env.get(k):
-                        os.environ.pop(k, None)
-                core._hook('claude', 'start')
-
-        hook(TMUX='/tmp/tmux-1/default,1,0')
-        hook(STY='1.ttys001.host')
+        self.claude_hook(TMUX='/tmp/tmux-1/default,1,0')
+        self.claude_hook(STY='1.ttys001.host')
         self.assertFalse(os.path.exists(self.sb.path()))
-        hook()  # control: the same hook in the Rex pane itself is recorded
+        self.claude_hook()
         self.assertEqual(self.sb.read_rows()[0][5:7], ['claude', SID_A])
 
     def test_hook_with_an_odd_block_id_records_nothing(self):
-        core = load_core(self.sb)
-        core.STATE, core.CLAUDE = self.sb.state, os.path.join(self.sb.home, '.claude')
-        apid = 4242
-        write_json(os.path.join(core.CLAUDE, 'sessions', '%d.json' % apid),
-                   {'sessionId': SID_A, 'kind': 'interactive', 'entrypoint': 'cli', 'cwd': '/tmp'})
-        chain = [(apid, 'claude', '/x/claude'), (777, 'zsh', '/bin/zsh')]
         for block in ('block:../escape', 'block:a.b', 'block:-x', 'block:', BLOCK_A):
-            with mock.patch.object(core, 'ancestors', return_value=chain), \
-                    mock.patch.object(core.sys, 'stdin', io.StringIO(json.dumps({'session_id': SID_A}))), \
-                    mock.patch.dict(os.environ, {'REX_BLOCK': block}):
-                os.environ.pop('TMUX', None)
-                os.environ.pop('STY', None)
-                core._hook('claude', 'start')
+            self.claude_hook(block)
         self.assertFalse(os.path.exists(os.path.join(self.sb.state, '..', 'escape')))
-        self.assertEqual(sorted(os.listdir(self.sb.state)), ['.lock-' + BLOCK_A[6:], '.seen-claude', BLOCK_A[6:]],
-                         'only the control')
+        self.assertEqual(sorted(os.listdir(self.sb.state)), ['.lock-' + BLOCK_A[6:], '.seen-claude', BLOCK_A[6:]])
 
     def test_split_only_on_newline_and_clean_control_characters(self):
-        core = load_core(self.sb)
-        core.STATE = self.sb.state
-        self.sb.write_records([row('100.1', T1, cmd='echo a\u2028b\rc\x85d'), row('100.2', T2, cmd='ls')])
-        entries = core.load(self.sb.path())
-        self.assertEqual([e['cmd'] for e in entries], ['echo a\u2028b\rc\x85d', 'ls'])
-        core.save(self.sb.path(), entries)
+        self.sb.write_records([row('100.1', T1, cmd='echo a\u2028b\rc\x85d'),
+                               row('100.2', T2, kind='codex', sid=SID_A, cmd='codex', state='run')])
+        self.assertEqual(self.sb.core('boot')[0], 0)
         data = self.sb.read_bytes().decode('utf-8')
         self.assertFalse(re.search('[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]', data), repr(data))
-        self.assertEqual([r[12] for r in self.sb.read_rows()], ['echo a b c d', 'ls'])
+        self.assertEqual([r[12] for r in self.sb.read_rows()], ['echo a b c d', 'codex'])
 
     def test_terminal_escapes_are_not_printed(self):
         self.sb.transcript(SID_A)
@@ -383,6 +364,13 @@ class Ordering(Base):
 # ---------------------------------------------------------------- banner
 
 class Banner(Base):
+    def test_malformed_session_id_is_never_sent_to_the_shell(self):
+        for sid in ('invalid id', '12345678; echo unexpected', '../12345678'):
+            self.sb.write_records([row('100.1', T1, kind='codex', sid=sid, state='run')])
+            for command in ('boot', 'ui'):
+                rc, out, err = self.sb.core(command)
+                self.assertEqual((rc, out), (0, ''), err)
+
     def test_agent_interrupted_prefills_every_time_history_once(self):
         self.sb.transcript(SID_A)
         self.sb.write_records([row('100.1', T1, cmd='ls'),
@@ -600,33 +588,18 @@ class I18n(Base):
         self.assertIn('这个窗格最近的命令', err)
         self.assertIn('被信号终止', err)
 
-    def test_every_message_has_both_languages(self):
-        core = load_core()
-        for key, (en, zh) in core.MSG.items():
-            self.assertTrue(en and zh, key)
-            self.assertEqual(self.holes(en), self.holes(zh), key)
-            self.assertFalse(any('一' <= ch <= '鿿' for ch in en), key)
-        self.assertEqual(len(core.HELP), 2)
-        self.assertEqual(self.holes(core.HELP[0]), self.holes(core.HELP[1]))
+    def test_help_documents_the_same_commands_in_both_languages(self):
+        for locale in ['en_US', 'zh_CN']:
+            help_text = self.sb.core('help', env={'LANG': locale})[2]
+            for action in ['rxr -a', 'rxr resume', 'rxr config', 'MM-DD HH:MM:SS']:
+                self.assertIn(action, help_text)
 
     def test_installer_messages_have_both_languages(self):
-        import importlib.machinery
-        import importlib.util
-        from helpers import INSTALL
-        loader = importlib.machinery.SourceFileLoader('rxr_install', INSTALL)
-        spec = importlib.util.spec_from_loader('rxr_install', loader)
-        mod = importlib.util.module_from_spec(spec)
-        loader.exec_module(mod)
-        for key, (en, zh) in mod.MSG.items():
-            self.assertTrue(en and zh, key)
-            self.assertEqual(self.holes(en), self.holes(zh), key)
+        for locale, word in [('en_US', 'would'), ('zh_CN', '演习')]:
+            rc, out, err = self.sb.install('--dry-run', env={'LANG': locale})
+            self.assertEqual(rc, 0, err)
+            self.assertIn(word, out + err)
 
-    @staticmethod
-    def holes(s):
-        return sorted(re.findall(r'%(?:\(\w+\))?[sd]', s))
-
-
-# ---------------------------------------------------------------- config
 
 class Config(Base):
     def setUp(self):
@@ -800,14 +773,15 @@ class Config(Base):
 
 class Resume(Base):
     def test_newer_session_for_the_same_pid_supersedes_an_interrupted_one(self):
-        core = load_core(self.sb)
-        self.sb.write_records([row('501.1', T1, kind='pi', sid=SID_A, state='run', spid=501, apid=601)])
-        self.sb.write_records([row('502.2', T2, kind='pi', sid=SID_B, state='run', spid=502, apid=601)],
+        pid = os.getpid()
+        self.sb.fake('ps', '#!/bin/sh\necho "502 /bin/pi"\n')
+        self.sb.write_records([row('501.1', T1, kind='pi', sid=SID_A, state='run', spid=501, apid=pid)])
+        self.sb.write_records([row('502.2', T2, kind='pi', sid=SID_B, state='run', spid=502, apid=pid)],
                               block=BLOCK_B)
-        with mock.patch.object(core, 'alive', return_value=True), \
-                mock.patch.object(core, 'proc', return_value=(502, 'pi', 'pi')):
-            self.assertEqual(core.running('pi', SID_A), [])
-            self.assertEqual(core.running('pi', SID_B), [601])
+        self.assertEqual(self.sb.core('resume', SID_A)[0], 0)
+        rc, out, err = self.sb.core('resume', SID_B)
+        self.assertEqual((rc, out), (1, ''))
+        self.assertIn('already running', err)
 
     def test_extra_spaces_in_resume_still_claim_the_session(self):
         pid = os.getpid()
@@ -945,320 +919,19 @@ class Resume(Base):
             p.wait()
 
 
-class CodexResume(Base):
-    """A daemon holding the rollout is normal even after the last TUI disconnected."""
-    DAEMON = 800
-
-    def setUp(self):
-        super().setUp()
-        self.proj = os.path.join(self.sb.root, 'proj')
-        os.makedirs(self.proj)
-        self.sb.write_records([
-            row('h%d.1' % DEAD, T1, kind='codex', sid=SID_C, state='run', apid=DEAD, cwd=self.proj, cmd='codex'),
-            row('777.2', T2, state='run', spid=777, cmd='rxr resume ' + SID_C),
-        ])
-
-    def resume(self, holders, tuis=None):
-        core = load_core(self.sb)
-        processes = [(pid, True, words) for pid, words in (tuis or {}).items()]
-        out, err = io.StringIO(), io.StringIO()
-        env = {'RXR_SPID': '777', 'REX_BLOCK': BLOCK_A}
-        with mock.patch.object(core, 'lsof_pids', return_value=holders), \
-                mock.patch.object(core, 'is_codex_daemon', lambda p: p == self.DAEMON), \
-                mock.patch.object(core, 'codex_clis', return_value=list(tuis or {})), \
-                mock.patch.object(core, 'codex_processes', return_value=processes), \
-                mock.patch.object(core, 'label_of', lambda b: 'pane ' + b[-1]), \
-                mock.patch.object(core, 'all_panes', wraps=core.all_panes) as scans, \
-                mock.patch.object(core.time, 'sleep', side_effect=lambda s: self.assertLess(s, 1)), \
-                mock.patch.dict(os.environ, env), \
-                mock.patch.object(sys, 'stdout', out), mock.patch.object(sys, 'stderr', err):
-            rc = core.resume([SID_C])
-        if rc == 0:
-            self.assertEqual(scans.call_count, 1)
-        return rc, out.getvalue(), err.getvalue()
-
-    def assert_session_still_prefilled(self):
-        rows = self.sb.read_rows()
-        self.assertEqual([r[0] for r in rows], ['h%d.1' % DEAD], 'the refused resume left no row')
-        rc, out, err = self.sb.core('boot')
-        self.assertIn('Z\trxr resume ' + SID_C, out, 'the next shell still offers the session')
-
-    def test_daemon_only_reconnects_immediately(self):
-        rc, out, err = self.resume([self.DAEMON], {601: ['codex', 'resume', SID_A]})
-        self.assertEqual((rc, out), (0, 'X\t%s\tcodex\tresume\t%s\n' % (self.proj, SID_C)))
-        self.assertNotIn('waiting', err)
-        self.assertEqual(self.sb.read_rows()[0][5:7], ['codex', SID_C])
-
-    def test_idle_session_scans_panes_once(self):
-        self.assertEqual(self.resume([])[0], 0)
-
-    def test_independent_holder_is_refused(self):
-        rc, out, err = self.resume([self.DAEMON, 601])
-        self.assertEqual((rc, out), (1, ''))
-        self.assertIn('already running', err)
-        self.assert_session_still_prefilled()
-
-    def test_native_resume_in_an_unrecorded_terminal_is_refused(self):
-        rc, out, err = self.resume([self.DAEMON], {601: ['codex', 'resume', SID_C]})
-        self.assertEqual((rc, out), (1, ''))
-        self.assertIn('already running', err)
-        self.assert_session_still_prefilled()
-
-    def resuming_from_ps(self, *lines):
-        core = load_core(self.sb)
-        pids = [int(line.split()[0]) for line in lines]
-        result = subprocess.CompletedProcess([], 0, stdout='\n'.join(lines))
-        with mock.patch.object(core, 'codex_clis', return_value=pids), \
-                mock.patch.object(core.subprocess, 'run', return_value=result), \
-                mock.patch.object(core, 'cwds', return_value={601: self.proj}):
-            return core.codex_resuming(SID_C)
-
-    def test_remote_exec_does_not_hide_an_explicit_resume(self):
-        self.assertEqual(self.resuming_from_ps('701 ?? codex exec --remote unix:///s hi',
-                                               '601 ttys001 codex resume ' + SID_C), [601])
-
-    def test_resume_as_an_option_value_is_not_the_subcommand(self):
-        self.assertEqual(self.resuming_from_ps('601 ttys001 codex -C resume resume ' + SID_C), [601])
-
-    def test_resume_with_spaces_in_cd(self):
-        path = os.path.join(self.proj, 'my project')
-        os.mkdir(path)
-        os.mkdir(os.path.join(self.proj, 'my review'))
-        os.mkdir(os.path.join(self.proj, 'my resume'))
-        for args in ('-C ' + path, '--cd my project', '--cd=' + path, '-Cmy project',
-                     '-C my review', '--cd my resume', '-C my project -m o3'):
-            with self.subTest(args=args):
-                line = '601 ttys001 codex %s resume --yolo %s' % (args, SID_C)
-                self.assertEqual(self.resuming_from_ps(line), [601])
-
-    def test_resume_in_a_prompt_or_batch_command_is_ignored(self):
-        os.mkdir(os.path.join(self.proj, 'my project'))
-        for args in ('explain resume', '-- resume', '-C . explain resume', '-C . exec resume',
-                     '--cd my project explain resume', '-C my project exec resume',
-                     'exec resume', 'e --remote unix:///s resume', 'review resume', '-p resume'):
-            with self.subTest(args=args):
-                self.assertEqual(self.resuming_from_ps('601 ttys001 codex %s %s' % (args, SID_C)), [])
-        self.assertEqual(self.resuming_from_ps('601 ?? codex resume ' + SID_C), [])
-
-    def test_tui_switched_to_another_session_after_resume(self):
-        self.sb.write_records([row('502.2', T2, kind='codex', state='run', apid=601, sid=SID_B)],
-                              block=BLOCK_B)
-        self.assertEqual(self.resume([self.DAEMON], {601: ['codex', 'resume', SID_C]})[0], 0)
-
-    def test_reading_codex_history_does_not_hold_a_session(self):
-        core = load_core(self.sb)
-        result = subprocess.CompletedProcess([], 0, stdout='p101\nf3\nar\np202\nf4\nar\nf5\nau\np303\nf8\naw\n')
-        with mock.patch.object(core.subprocess, 'run', return_value=result) as run:
-            self.assertEqual(core.lsof_pids('codex', [self.sb.path()]), [202, 303])
-            self.assertEqual(core.lsof_pids('agy', [self.sb.path()]), [101, 202, 303])
-        self.assertIn('-a', run.call_args[0][0])
-        self.assertIn('agy', run.call_args[0][0])
-
-    def test_a_typed_resume_elsewhere_is_refused_before_the_hook(self):
-        self.sb.write_records([row('%d.3' % os.getpid(), T2, state='run', spid=os.getpid(),
-                                   cmd='codex resume ' + SID_C)], block=BLOCK_B)
-        rc, out, err = self.resume([self.DAEMON])
-        self.assertEqual((rc, out), (1, ''))
-        self.assertIn('It is running in: pane b', err)
-        self.assertEqual([r[0] for r in self.sb.read_rows()], ['h%d.1' % DEAD])
-
-    def assert_parallel_resume(self, sid, arg):
-        core = load_core(self.sb)
-        self.sb.write_records([row('h%d.1' % DEAD, T1, kind='codex', sid=sid, cwd=self.proj)], block=BLOCK_B)
-
-        def check_while_locked(*args):
-            # The second process must finish before this one releases its resume lock.
-            rc, out, err = self.sb.core('resume', arg, block=BLOCK_B)
-            self.assertEqual((rc, out), (0, 'X\t%s\tcodex\tresume\t%s\n' % (self.proj, sid)), err)
-            return []
-
-        with mock.patch.object(core, 'running', side_effect=check_while_locked) as check, \
-                mock.patch.object(sys, 'stdout', io.StringIO()), mock.patch.object(sys, 'stderr', io.StringIO()):
-            self.assertEqual(core.resume([SID_C]), 0)
-        check.assert_called_once()
-
-    def test_different_prefix_can_resume_while_another_is_being_checked(self):
-        self.assert_parallel_resume(SID_A, SID_A[:8])
-
-    def test_full_ids_with_the_same_prefix_can_resume_in_parallel(self):
-        other = SID_C[:-1] + '4'
-        self.assert_parallel_resume(other, other)
-
-    def test_prefix_must_still_identify_the_locked_session(self):
-        core = load_core(self.sb)
-        original = list(core.all_panes())
-        self.sb.write_records([row('h%d.2' % DEAD, T2, kind='codex', sid=SID_C[:-1] + '4')], block=BLOCK_B)
-        other = [(BLOCK_B, core.load(self.sb.path(BLOCK_B)))]
-        for current, rc in ((original + other, 2), (other, 1)):
-            with self.subTest(rc=rc), mock.patch.object(core, 'all_panes', side_effect=[original, current]), \
-                    mock.patch.object(core, 'running') as running, mock.patch.object(sys, 'stderr', io.StringIO()):
-                self.assertEqual(core.resume([SID_C[:8]]), rc)
-                running.assert_not_called()
-
-    def test_unavailable_pane_lock_never_rewrites_the_record_or_launches(self):
-        core = load_core(self.sb)
-        os.mkdir(core.lock_file(self.sb.path()))
-        before = self.sb.read_bytes()
-        rc, out, err = self.sb.core('resume', SID_C, env={'RXR_SPID': '777'})
-        self.assertEqual((rc, out), (1, ''), err)
-        self.assertIn('could not lock', err)
-        self.assertEqual(self.sb.read_bytes(), before)
-
-    def test_unavailable_resume_lock_refuses_without_claiming(self):
-        os.mkdir(os.path.join(self.sb.state, '.lock-resume'))
-        rc, out, err = self.sb.core('resume', SID_C, env={'RXR_SPID': '777'})
-        self.assertEqual((rc, out), (1, ''))
-        self.assertIn('could not lock the session', err)
-        self.assert_session_still_prefilled()
-
-    def test_concurrent_prefix_and_full_id_claim_only_once(self):
-        other = subprocess.Popen(['sleep', '30'])
-        self.addCleanup(other.wait)
-        self.addCleanup(other.kill)
-        callers = [(BLOCK_A, os.getpid(), SID_C), (BLOCK_B, other.pid, SID_C[:8])]
-        procs = []
-        for block, pid, arg in callers:
-            self.sb.write_records([
-                row('h%d.1' % DEAD, T1, kind='codex', sid=SID_C, state='exit', cwd=self.proj),
-                row('%d.2' % pid, T2, state='run', spid=pid, cmd='rxr resume ' + arg),
-            ], block=block)
-        for block, pid, arg in callers:
-            env = dict(self.sb.env, RXR_SPID=str(pid), REX_BLOCK=block)
-            procs.append(subprocess.Popen([self.sb.core_bin, 'resume', arg], env=env,
-                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
-        result = [p.communicate(timeout=15) for p in procs]
-        self.assertEqual(sorted(p.returncode for p in procs), [0, 1], result)
-        self.assertEqual(sum(out.startswith('X\t') for out, _ in result), 1)
-        self.assertEqual(sum('already running' in err for _, err in result), 1)
-        self.assertTrue(all(len(self.sb.read_rows(b)) == 1 for b, _, _ in callers))
-
-    def test_ctrl_c_while_sending_the_launch_restores_the_previous_row(self):
-        core = load_core(self.sb)
-        before = self.sb.read_rows()[0]
-        env = {'RXR_SPID': '777', 'REX_BLOCK': BLOCK_A}
-        with mock.patch.dict(os.environ, env), mock.patch.object(sys, 'stderr', io.StringIO()), \
-                mock.patch.object(sys.stdout, 'write', side_effect=KeyboardInterrupt):
-            self.assertEqual(core.resume([SID_C]), 130)
-        self.assertEqual([r[:13] for r in self.sb.read_rows()], [before])
-
-    def test_ctrl_c_during_check(self):
-        core = load_core(self.sb)
-        env = {'RXR_SPID': '777', 'REX_BLOCK': BLOCK_A}
-        with mock.patch.dict(os.environ, env), mock.patch.object(core, 'running', side_effect=KeyboardInterrupt), \
-                mock.patch.object(sys, 'stderr', io.StringIO()) as err:
-            self.assertEqual(core.resume([SID_C]), 130)
-        self.assertIn('cancelled; nothing resumed', err.getvalue())
-        self.assert_session_still_prefilled()
-
-    def test_any_failed_resume_leaves_no_row(self):
-        rc, out, err = self.sb.core('resume', 'deadbeef-not-a-session', env={'RXR_SPID': '777'})
-        self.assertEqual(rc, 1)
-        self.assert_session_still_prefilled()
-        self.sb.write_records([row('777.2', T2, state='run', spid=777, cmd='rxr resume x')])
-        self.sb.core('resume', 'x', env={'RXR_SPID': '778'})
-        self.assertEqual(len(self.sb.read_rows()), 1, 'only the calling shell\'s row goes')
-
-
-# ---------------------------------------------------------------- the pane's lock
-
-LOCK_RACE = r'''
-import importlib.machinery, importlib.util, sys, time
-loader = importlib.machinery.SourceFileLoader('rxr_core', sys.argv[1])
-core = importlib.util.module_from_spec(importlib.util.spec_from_loader('rxr_core', loader))
-loader.exec_module(core)
-i, go, unlocked = int(sys.argv[2]), float(sys.argv[3]), sys.argv[4] == '1'
-real = core.load
-def slow(path):  # widen the window between load and save
-    entries = real(path)
-    time.sleep(0.15)
-    return entries
-core.load = slow
-if unlocked:
-    import contextlib
-    core.locked = lambda *a, **k: contextlib.nullcontext()
-time.sleep(max(0, go - time.time()))
-core.record_start(core.pane_file(sys.argv[5]), 'pi', '%08d-0000-4000-8000-000000000000' % i, 1000 + i, 777, '/w', '-')
-'''
-
-
-class Lock(Base):
-    """Every load, change and save of a record holds the pane's lock (rxr.zsh takes it too)."""
-
-    def race(self, n, unlocked=False):
-        script = os.path.join(self.sb.root, 'race.py')
-        with open(script, 'w') as f:
-            f.write(LOCK_RACE)
-        go = time.time() + 1.0
-        procs = [subprocess.Popen([sys.executable, '-IB', script, CORE, str(i), str(go), '1' if unlocked else '0',
-                                   BLOCK_A], env=self.sb.env) for i in range(n)]
-        for p in procs:
-            self.assertEqual(p.wait(timeout=30), 0)
-        return self.sb.read_rows() if os.path.exists(self.sb.path()) else []
-
-    def test_concurrent_writers_lose_nothing(self):
-        self.assertEqual(sorted(int(r[8]) for r in self.race(5)), [1000, 1001, 1002, 1003, 1004])
-
-    def test_without_the_lock_they_would(self):
-        """Control: the same race with locked() taken out loses rows, so the test above sees the lock."""
-        self.assertLess(len(self.race(5, unlocked=True)), 5)
-
-    def test_a_lock_held_too_long_is_given_up(self):
-        core = load_core(self.sb)
-        core.LOCK_WAIT = 0.3
-        lock = core.lock_file(self.sb.path())
-        os.makedirs(self.sb.state)
-        holder = subprocess.Popen([sys.executable, '-IBc', 'import fcntl, os, sys, time\n'
-                                   'fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n'
-                                   'fcntl.lockf(fd, fcntl.LOCK_EX); print("held", flush=True); time.sleep(30)', lock],
-                                  stdout=subprocess.PIPE, text=True)
-        try:
-            self.assertEqual(holder.stdout.readline(), 'held\n')
-            t = time.monotonic()
-            core.record_start(self.sb.path(), 'pi', SID_A, 1234, 777, '/w', '-')
-            waited = time.monotonic() - t
-        finally:
-            holder.kill()
-            holder.wait()
-            holder.stdout.close()
-        self.assertGreaterEqual(waited, 0.3)
-        self.assertLess(waited, 1.5)
-        self.assertEqual([r[6] for r in self.sb.read_rows()], [SID_A], 'went on without the lock')
-        self.assertEqual(stat_mode(lock), 0o600)
-
-    def test_gc_takes_the_lock_file_with_the_record(self):
-        core = load_core(self.sb)
-        core.record_start(self.sb.path(), 'pi', SID_A, 1234, 777, '/w', '-')
-        lock = core.lock_file(self.sb.path())
-        self.assertTrue(os.path.exists(lock))
-        os.makedirs(core.CLOSED, exist_ok=True)
-        with open(os.path.join(core.CLOSED, BLOCK_A[6:]), 'w') as f:
-            f.write('1\n')
-        with mock.patch.object(core, 'rex_json', lambda *a: {'sessions': [{'session_id': 'S'}]} if a == ('ls',)
-                               else {'blocks': [{'block_id': BLOCK_B}]}):
-            core.gc()
-        self.assertFalse(os.path.exists(self.sb.path()) or os.path.exists(lock))
-
-
-def stat_mode(p):
-    return os.stat(p).st_mode & 0o777
-
-
 class TestEnvironment(unittest.TestCase):
     """The developer's environment never reaches the tests (helpers cuts it down)."""
 
     def test_core_paths_stay_out_of_the_real_home(self):
         self.assertTrue(set(os.environ) <= {'PATH', 'TMPDIR', 'HOME', 'TZ'}, sorted(os.environ))
         self.assertEqual(os.environ['HOME'], NOWHERE)
-        core = load_core()
-        for name in ('HOME', 'STATE', 'CLAUDE', 'AGY', 'COPILOT', 'PI', 'OPENCODE', 'CONFIG'):
-            v = getattr(core, name)
-            self.assertTrue(v.startswith(NOWHERE), (name, v))
-            self.assertFalse(v == REAL_HOME or v.startswith(REAL_HOME + '/'), name)
         sb = Sandbox()
         try:
-            core = load_core(sb)
-            for name in ('HOME', 'STATE', 'CLAUDE', 'AGY', 'COPILOT', 'PI', 'OPENCODE', 'CONFIG'):
-                self.assertTrue(getattr(core, name).startswith(sb.root + '/'), name)
+            for name in ('HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME'):
+                self.assertTrue(sb.env[name].startswith(sb.root + '/'), name)
+                self.assertFalse(sb.env[name].startswith(REAL_HOME + '/'), name)
+            self.assertEqual(sb.core('config', 'set', 'lang', 'zh')[0], 0)
+            self.assertTrue(Path(sb.config).exists())
         finally:
             sb.cleanup()
 
@@ -1281,6 +954,20 @@ else:
 
 
 class RexLayout(Base):
+    def test_gc_removes_only_expired_temporary_writes(self):
+        self.sb.fake('rex', FAKE_REX)
+        self.sb.write_records([row('100.1', T1)])
+        state = Path(self.sb.state)
+        expired = ['.rxr-test123.tmp', 'rxrtest-aaaaaaaa.123.tmp']
+        kept = ['.other.tmp', '.rxr-recent.tmp']
+        for name in expired + kept:
+            path = state / name
+            path.touch()
+            if name != '.rxr-recent.tmp':
+                os.utime(path, (1, 1))
+        self.assertEqual(self.sb.core('gc')[0], 0)
+        self.assertCountEqual([p.name for p in state.glob('*.tmp')], kept)
+
     def test_literal_state_path_for_cross_pane_lookup_and_gc(self):
         self.sb.fake('rex', FAKE_REX)
         root = os.path.join(self.sb.root, 'state[1]')
@@ -1323,7 +1010,7 @@ class RexLayout(Base):
         self.assertTrue(os.path.exists(self.sb.path(BLOCK_A)))
 
     def test_only_pane_records_are_listed_and_collected(self):
-        """The state directory holds more than records: install.py's manifest, *.tmp, .seen-*."""
+        """The state directory holds more than records: the install manifest, *.tmp, .seen-*."""
         self.sb.fake('rex', FAKE_REX)
         self.sb.write_records([row('100.1', T1, cmd='ls')], block=BLOCK_A)
         self.sb.write_records([row('100.1', T1, cmd='ls')], block=BLOCK_B)
@@ -1364,21 +1051,10 @@ class RexLayout(Base):
         self.assertFalse(os.path.exists(os.path.join(self.sb.state, '.closed')))
 
 
-# ---------------------------------------------------------------- interpreter
-
-class Interpreter(Base):
-    def test_core_runs_under_the_python_running_the_tests(self):
-        """`make test PYTHON=/usr/bin/python3` tests rxr-core under that Python, not PATH's python3."""
-        log = os.path.join(self.sb.root, 'ps.log')
-        self.sb.fake('ps', '#!/bin/sh\n/bin/ps -o args= -p $PPID >> %s\nexec /bin/ps "$@"\n' % log)
-        self.sb.core('hook', 'claude', 'start', stdin=json.dumps({'session_id': SID_A}))
-        with open(log) as f:
-            argv = f.readline().split()  # the rxr-core process: <python> -IB <rxr-core> hook ...
-        self.assertEqual(argv[1:4], ['-IB', self.sb.core_bin, 'hook'])
-        # argv[0]: sys.executable, or the binary Apple's /usr/bin/python3 re-executes as
-        probe = subprocess.run([argv[0], '-I', '-c', 'import sys; print(sys.version)'],
-                               capture_output=True, text=True, env=self.sb.env).stdout
-        self.assertEqual(probe.strip(), sys.version)
+class NativeBinary(Base):
+    def test_core_needs_no_python_on_path(self):
+        rc, out, err = self.sb.core('version', env={'PATH': self.sb.bin})
+        self.assertEqual((rc, out, err), (0, 'rxr 0.3.0\n', ''))
 
 
 # ---------------------------------------------------------------- codex pane
@@ -1394,76 +1070,114 @@ class CodexPane(Base):
         os.makedirs(self.a)
         os.makedirs(self.b)
         os.symlink(self.b, os.path.join(self.sb.home, 'b-link'))
+        self.pending = Path(self.sb.state) / '.pending'
+        self.clients = {}
+        for slot in (601, 602):
+            child = subprocess.Popen(['sleep', '120'])
+            self.addCleanup(child.wait)
+            self.addCleanup(child.terminate)
+            self.clients[slot] = child.pid
 
-    def start(self, procs, cwd, hook_chain=DAEMON, reports=None, status=None, wait=None):
-        """procs: {pid: (tty, args, cwd)}; pid 60x / 70x runs under shell 50x. Starts
-        from fresh records, so each call shows only where this one recorded."""
+    def probes(self, procs, hook_chain):
+        # The Rust core checks real PID liveness. Map the two fixture TUIs to
+        # live child processes, but serve their metadata from a controlled table.
+        ps = ['#!/bin/sh', 'case "$1:$2:$4" in',
+              '  -A:*) cat "$HOME/table" ;;',
+              '  -o:pid=,tty=,args=:*) cat "$HOME/args" ;;',
+              '  -o:pid=,tty=,lstart=:*) cat "$HOME/identities" ;;',
+              '  -o:ppid=,comm=:501|-o:ppid=,comm=:502) echo "1 /bin/zsh" ;;']
+        table, args, identities, directories = [], [], [], []
+        for slot, (tty, argv, cwd) in procs.items():
+            pid = self.clients.get(slot, slot)
+            table.append(f'{pid} {argv.split()[0]}')
+            args.append(f'{pid} {tty} {argv}')
+            identities.append(f'{pid} {tty} Fri Dec 18 10:00:00 2026')
+            directories.extend([f'p{pid}', 'fcwd', f'n{cwd}'])
+            ps.append(f'  -o:ppid=,comm=:{pid}) echo "{500 + slot % 10} /opt/bin/codex" ;;')
+        _, _, path = hook_chain[-1]
+        parent = self.clients.get(hook_chain[-1][0], hook_chain[-1][0])
+        if parent not in self.clients.values():
+            ps.append(f'  -o:ppid=,comm=:{parent}) echo "1 {path}" ;;')
+        ps.extend([f'  -o:ppid=,comm=:*) echo "{parent} /bin/sh" ;;', 'esac'])
+        for name, rows in [('table', table), ('args', args), ('identities', identities), ('dirs', directories)]:
+            Path(self.sb.home, name).write_text('\n'.join(rows) + '\n')
+        self.sb.fake('ps', '\n'.join(ps) + '\n')
+        self.sb.fake('lsof', '#!/bin/sh\n[ "$1 $2" = "-b -w" ] || exit 1\ncat "$HOME/dirs"\n')
+
+    def report(self, slot, sid=SID_C, **fields):
+        record = dict(program='codex', owner=dict(pid=self.clients[slot], name='codex'),
+                      command=['/opt/bin/codex', 'resume', sid], chosen=True)
+        record.update(fields)
+        return record
+
+    def start(self, procs, cwd, hook_chain=DAEMON, reports=None, before_report=None,
+              delayed=False, timeout_a=False, expect_pending=False):
         self.sb.write_records([row('501.1', T1, spid=501)], block=BLOCK_A)
         self.sb.write_records([row('502.1', T1, spid=502, state='run', code='-', cmd='codex', n=2)], block=BLOCK_B)
-        core = load_core(self.sb)
-        core.STATE = self.sb.state
-        if wait:
-            core.wait_for_codex = wait
-        table = dict(procs)
-        table[800] = ('??', '/u/.codex/app-server-daemon/codex app-server', '/')
-
-        def run(cmd, **_):
-            out = ''
-            if cmd[:2] == ['ps', '-A']:
-                out = ''.join(' %d %s\n' % (p, t[1].split()[0]) for p, t in table.items())
-            elif cmd[:3] == ['ps', '-o', 'pid=,tty=,lstart=']:
-                out = ''.join('%d %s Fri Dec 18 10:00:00 2026\n' % (p, table[p][0])
-                              for p in map(int, cmd[4].split(',')) if p in table)
-            elif cmd[:3] == ['ps', '-o', 'pid=,tty=,args=']:
-                out = ''.join('%d %s %s\n' % (p, table[p][0], table[p][1])
-                              for p in map(int, cmd[4].split(',')) if p in table)
-            elif cmd[0] == 'lsof':
-                self.assertTrue({'-b', '-w'} <= set(cmd), 'lsof must not stat() the mount points')
-                out = ''.join('p%d\nfcwd\nn%s\n' % (p, table[p][2])
-                              for p in map(int, cmd[cmd.index('-p') + 1].split(',')) if p in table)
-            elif 'program_resume_records' in cmd:
-                block = cmd[cmd.index('-b') + 1]
-                self.assertEqual(cmd[cmd.index('-s') + 1], block)
-                out = json.dumps({'records': reports(block) if reports else []})
-            elif 'program_status' in cmd:
-                block = cmd[cmd.index('-b') + 1]
-                self.assertEqual(cmd[cmd.index('-s') + 1], block)
-                out = json.dumps({'records': status(block) if status else []})
-            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr='')
-
-        def ancestors(pid):
-            if pid == 900:
-                return hook_chain
-            return [(pid, 'codex', '/opt/bin/codex'), (500 + pid % 10, 'zsh', '/bin/zsh')]
-
-        def worker(cmd, **kw):
-            if 'events' in cmd:
-                raise FileNotFoundError('exercise the fallback without an event stream')
-            self.assertTrue(kw['start_new_session'])
-            # macOS can deny getcwd() in Documents after the hook detaches.
-            self.assertEqual(kw['cwd'], '/')
-            with mock.patch.dict(os.environ), mock.patch.object(os, 'getcwd', side_effect=PermissionError):
-                core.main(cmd[3:])
-
-        self.elapsed = 0
-
-        def sleep(seconds):
-            self.elapsed += seconds
-            self.assertLess(self.elapsed, 3000, 'stop when the matching TUI goes idle')
-
-        stdin = io.StringIO(json.dumps({'session_id': SID_C, 'cwd': cwd}))
-        with mock.patch.object(core.subprocess, 'run', run), \
-                mock.patch.object(core.subprocess, 'Popen', worker), \
-                mock.patch.object(core, 'alive', lambda pid: pid in table), \
-                mock.patch.object(core.time, 'sleep', sleep), \
-                mock.patch.object(core.time, 'monotonic', lambda: self.elapsed), \
-                mock.patch.object(core, 'ancestors', ancestors), \
-                mock.patch.object(core.os, 'getppid', return_value=900), \
-                mock.patch.object(core.sys, 'platform', 'darwin'), \
-                mock.patch.object(core.sys, 'stdin', stdin):
-            core._hook('codex', 'start')
+        self.probes(procs, hook_chain)
+        records = reports or {}
+        for block in (BLOCK_A, BLOCK_B):
+            write_json(os.path.join(self.sb.home, block), dict(records=records.get(block, [])))
+        ready = Path(self.sb.home, 'release')
+        queried = Path(self.sb.home, 'queried')
+        ready.unlink(missing_ok=True)
+        queried.unlink(missing_ok=True)
+        # A detached worker must use the persisted working directory and
+        # address each original Rex pane explicitly. Pause it before the reply.
+        self.sb.fake('rex', r'''#!/bin/sh
+[ "$PWD" = / ] || exit 2
+[ "$4 $5 $6 $8" = "block call -s -b" ] && [ "$7" = "$9" ] || exit 2
+if [ "$9" = block:rxrtest-aaaaaaaa ] && [ "$TIMEOUT_A" = 1 ]; then exec sleep 5; fi
+if [ "${10}" = program_resume_records ]; then
+    if [ "$9" = block:rxrtest-bbbbbbbb ]; then echo "$PPID" >> "$HOME/queried"; fi
+    if [ ! -e "$HOME/release" ]; then
+        echo '{"records":[]}'
+        exit
+    fi
+fi
+cat "$HOME/$9"
+''')
+        if not delayed and not before_report:
+            ready.touch()
+        result = self.sb.core('hook', 'codex', 'start', stdin=json.dumps(dict(session_id=SID_C, cwd=cwd)),
+                              env={'TIMEOUT_A': '1' if timeout_a else '0'})
+        self.assertEqual(result, (0, '', ''))
+        attempts = list(self.pending.glob('*.json'))
+        if expect_pending:
+            self.assertTrue(attempts, 'ambiguous clients must leave recoverable evidence')
+        if attempts:
+            self.assertEqual(len(attempts), 1)
+            self.wait_for(lambda: queried.exists() and queried.stat().st_size)
+            if before_report:
+                before_report()
+            ready.touch()
+            worker = int(queried.read_text().splitlines()[0])
+            if expect_pending:
+                self.wait_for(lambda: not self.worker_alive(worker) or len(queried.read_text().splitlines()) >= 3)
+                self.assertTrue(attempts[0].exists())
+            else:
+                self.wait_for(lambda: not attempts[0].exists())
+            # An ambiguous result is deliberately still pending. Remove the
+            # test fixture to let an unmatched detached worker finish promptly.
+            attempts[0].unlink(missing_ok=True)
+            self.wait_for(lambda: not self.worker_alive(worker))
         got = [b for b in (BLOCK_A, BLOCK_B) for r in self.sb.read_rows(b) if r[5:7] == ['codex', SID_C]]
         return got[0] if len(got) == 1 else got or None
+
+    @staticmethod
+    def worker_alive(pid):
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    def wait_for(self, condition):
+        end = time.monotonic() + 8
+        while not condition():
+            if time.monotonic() >= end:
+                self.fail('timed out waiting for Codex worker')
+            time.sleep(.02)
 
     def tui(self, cwd, args='/opt/bin/codex'):
         return ('ttys001', args, cwd)
@@ -1504,44 +1218,25 @@ class CodexPane(Base):
         self.assertEqual(self.start(procs, os.path.join(self.sb.home, 'b-link')), BLOCK_B)
 
     def test_two_tuis_in_the_same_dir_are_skipped(self):
-        self.assertIsNone(self.start({601: self.tui(self.a), 602: self.tui(self.a)}, self.a))
-        self.assertLessEqual(self.elapsed, 120)
+        self.assertIsNone(self.start({601: self.tui(self.a), 602: self.tui(self.a)}, self.a,
+                                     expect_pending=True))
 
-    def test_same_dir_restart_prefills_the_session_when_the_worker_cannot_read_cwd(self):
+    def test_delayed_match_from_detached_worker_prefills_on_restart(self):
         procs = {601: self.tui(self.b), 602: self.tui(self.b)}
-        report = {'program': 'codex', 'owner': {'pid': 602, 'name': 'codex'},
-                  'command': ['codex', 'resume', SID_C], 'chosen': True}
-
-        def after_first_turn(block):
-            return [report] if block == BLOCK_B and self.elapsed >= 18 else []
-
-        self.assertEqual(self.start(procs, self.b, reports=after_first_turn), BLOCK_B)
+        self.assertEqual(self.start(procs, self.b, reports={BLOCK_B: [self.report(602)]},
+                                    delayed=True), BLOCK_B)
         record, = self.sb.read_rows(BLOCK_B)
         self.assertEqual(record[0], '502.1')
-        self.assertEqual(record[5:10], ['codex', SID_C, '502', '602', self.b])
+        self.assertEqual(record[5:10], ['codex', SID_C, '502', str(self.clients[602]), self.b])
         for command in ('boot', 'ui'):
             rc, out, err = self.sb.core(command, block=BLOCK_B)
             self.assertEqual(rc, 0, err)
             self.assertIn('Z\trxr resume ' + SID_C, out)
 
-    def test_same_dir_first_report_after_a_38_minute_turn_survives_normal_exit(self):
+    def test_delayed_first_turn_survives_normal_exit(self):
         procs = {601: self.tui(self.b), 602: self.tui(self.b)}
-        owner = {'pid': 602, 'name': 'codex'}
-
-        def status(block):
-            if block == BLOCK_A:
-                return []
-            state = 'blocked' if self.elapsed < 300 else 'working'
-            if self.elapsed >= 2278:
-                state = 'done'
-            return [{'app': 'codex', 'state': state, 'owner': owner}]
-
-        def reports(block):
-            if block != BLOCK_B or self.elapsed < 2278:
-                return []
-            return [{'program': 'codex', 'owner': owner, 'command': ['codex', 'resume', SID_C], 'chosen': True}]
-
-        self.assertEqual(self.start(procs, self.b, reports=reports, status=status), BLOCK_B)
+        self.assertEqual(self.start(procs, self.b, reports={BLOCK_B: [self.report(602)]},
+                                    delayed=True), BLOCK_B)
         script = 'source "$1"; _rxr_finish 502.1 0'
         rc, _, err = self.sb.run(['/bin/zsh', '-fic', script, 'zsh', self.sb.zsh_src], block=BLOCK_B)
         self.assertEqual(rc, 0, err)
@@ -1550,143 +1245,52 @@ class CodexPane(Base):
         self.assertIn('Z\trxr resume ' + SID_C, self.sb.core('ui', block=BLOCK_B)[1])
         self.assertNotIn('Z\t', self.sb.core('boot', block=BLOCK_B)[1])
 
-    def test_same_dir_status_cannot_identify_a_session_or_keep_a_stale_worker(self):
-        procs = {601: self.tui(self.a), 602: self.tui(self.a)}
-
-        def status(block):
-            if block == BLOCK_A:
-                return []
-            pid = 602 if self.elapsed < 240 else 603
-            return [{'app': 'codex', 'state': 'working', 'owner': {'pid': pid, 'name': 'codex'}}]
-
-        self.assertIsNone(self.start(procs, self.a, status=status))
-        self.assertGreaterEqual(self.elapsed, 240)
-        self.assertLess(self.elapsed, 340)
-
-    def test_same_dir_busy_pane_with_another_report_does_not_prolong_the_search(self):
-        procs = {601: self.tui(self.a), 602: self.tui(self.a)}
-        owner = {'pid': 601, 'name': 'codex'}
-        other = {'program': 'codex', 'owner': owner, 'command': ['codex', 'resume', SID_A], 'chosen': True}
-
-        def status(block):
-            return [{'app': 'codex', 'owner': owner, 'state': 'working'}] if block == BLOCK_A else []
-
-        self.assertIsNone(self.start(procs, self.a, reports=lambda b: [other] if b == BLOCK_A else [], status=status))
-        self.assertLessEqual(self.elapsed, 120)
-
-    def test_same_dir_waits_for_a_report_before_the_first_minute_is_up(self):
-        procs = {601: self.tui(self.a), 602: self.tui(self.a)}
-        owner = {'pid': 602, 'name': 'codex'}
-
-        def status(block):
-            return [{'app': 'codex', 'state': 'working', 'owner': owner}] if block == BLOCK_B else []
-
-        def reports(block):
-            if block == BLOCK_B and 18 <= self.elapsed < 20:
-                return [{'program': 'codex', 'owner': owner, 'command': ['codex', 'resume', SID_C], 'chosen': True}]
-            return []
-
-        def wait(blocks, seconds):
-            self.assertEqual(blocks, [BLOCK_B])
-            self.assertLess(self.elapsed, 18)
-            self.elapsed = min(self.elapsed + seconds, 18)
-
-        self.assertEqual(self.start(procs, self.a, reports=reports, status=status, wait=wait), BLOCK_B)
-
-    def test_resume_event_wakes_a_long_wait_and_closes_the_listener(self):
-        core = load_core(self.sb)
-        event = {'type': 'session_event', 'payload': {'event': {'type': 'block_event', 'payload': {
-            'block_id': BLOCK_B, 'name': 'program_resume_changed'}}}}
-        self.sb.fake('rex', '#!/bin/sh\necho \'%s\'\nexec sleep 10\n' % json.dumps(event))
-        started = time.monotonic()
-        with mock.patch.dict(os.environ, self.sb.env):
-            core.wait_for_codex([BLOCK_B], 5)
-        self.assertLess(time.monotonic() - started, 3)
-
     def test_same_dir_uses_the_session_reported_by_that_panes_tui(self):
         procs = {601: self.tui(self.a), 602: self.tui(self.a)}
-        other = {'owner': {'pid': 601, 'name': 'codex'}, 'program': 'codex',
-                 'command': ['/opt/bin/codex', 'resume', SID_A], 'chosen': True}
-        target = dict(other, owner={'pid': 602, 'name': 'codex'}, command=['/opt/bin/codex', 'resume', SID_C])
-        attempts = []
-
-        def delayed(block):
-            if block == BLOCK_A:
-                return [other]
-            attempts.append(block)
-            return [target] if len(attempts) > 1 else []
-
-        self.assertEqual(self.start(procs, self.a, reports=delayed), BLOCK_B)
+        reports = {BLOCK_A: [self.report(601, SID_A)], BLOCK_B: [self.report(602)]}
+        self.assertEqual(self.start(procs, self.a, reports=reports, delayed=True), BLOCK_B)
         self.assertTrue(os.path.isfile(os.path.join(self.sb.state, '.seen-codex')))
-        for bad in (dict(target, owner=other['owner']), dict(target, source='detected'), dict(target, chosen=False),
-                    dict(target, command=['codex', 'exec', SID_C]), dict(target, command='codex resume ' + SID_C)):
-            self.assertIsNone(self.start(procs, self.a, reports=lambda b: [bad] if b == BLOCK_B else []))
+        for bad in (self.report(601), self.report(602, source='detected'), self.report(602, chosen=False),
+                    self.report(602, command=['codex', 'exec', SID_C]),
+                    self.report(602, command='codex resume ' + SID_C)):
+            with self.subTest(bad=bad):
+                self.assertIsNone(self.start(procs, self.a, reports={BLOCK_B: [bad]}, expect_pending=True))
 
     def test_same_dir_one_pane_times_out_but_the_other_matches(self):
         procs = {601: self.tui(self.a), 602: self.tui(self.a)}
-
-        def reports(block):
-            if block == BLOCK_A:
-                raise subprocess.TimeoutExpired('rex', 1)
-            return [{'program': 'codex', 'owner': {'pid': 602, 'name': 'codex'},
-                     'command': ['codex', 'resume', SID_C], 'chosen': True}]
-
-        self.assertEqual(self.start(procs, self.a, reports=reports), BLOCK_B)
+        self.assertEqual(self.start(procs, self.a, reports={BLOCK_B: [self.report(602)]},
+                                    timeout_a=True), BLOCK_B)
 
     def test_same_dir_late_report_preserves_the_shells_new_command(self):
         procs = {601: self.tui(self.a), 602: self.tui(self.a)}
         rows = [row('502.1', T1, spid=502), row('502.2', T2, spid=502, state='run', code='-', cmd='sleep 30')]
-        attempts = []
-
-        def delayed(block):
-            if block == BLOCK_A:
-                return []
-            attempts.append(block)
-            if len(attempts) == 1:
-                self.sb.write_records(rows, block)
-                later = time.time() + 1
-                os.utime(self.sb.path(block), (later, later))
-                return []
-            return [{'program': 'codex', 'owner': {'pid': 602, 'name': 'codex'},
-                     'command': ['codex', 'resume', SID_C], 'chosen': True}]
-
-        self.assertIsNone(self.start(procs, self.a, reports=delayed))
-        self.assertGreater(len(attempts), 1)
+        self.assertIsNone(self.start(procs, self.a, reports={BLOCK_B: [self.report(602)]},
+                                     before_report=lambda: self.sb.write_records(rows, BLOCK_B),
+                                     expect_pending=True))
         self.assertEqual(self.sb.read_rows(BLOCK_B), [r.split('\t') for r in rows])
 
     def test_same_dir_late_report_cannot_replace_a_new_session_in_the_same_tui(self):
         procs = {601: self.tui(self.a), 602: self.tui(self.a)}
-        newer = row('502.1', T1, spid=502, apid=602, state='run', code='-', kind='codex', sid=SID_A)
-
-        def delayed(block):
-            if block != BLOCK_B or self.elapsed < 18:
-                return []
-            self.sb.write_records([newer], block)
-            return [{'program': 'codex', 'owner': {'pid': 602, 'name': 'codex'},
-                     'command': ['codex', 'resume', SID_C], 'chosen': True}]
-
-        self.assertIsNone(self.start(procs, self.a, reports=delayed))
+        newer = row('502.1', T1, spid=502, apid=self.clients[602], state='run', code='-', kind='codex', sid=SID_A)
+        self.assertIsNone(self.start(procs, self.a, reports={BLOCK_B: [self.report(602)]},
+                                     before_report=lambda: self.sb.write_records([newer], BLOCK_B),
+                                     expect_pending=True))
         self.assertEqual(self.sb.read_rows(BLOCK_B), [newer.split('\t')])
 
     def test_same_dir_conflicting_reports_are_skipped(self):
         procs = {601: self.tui(self.a), 602: self.tui(self.a)}
-
-        def both(block):
-            return [{'program': 'codex', 'owner': {'pid': 601 if block == BLOCK_A else 602, 'name': 'codex'},
-                     'command': ['codex', 'resume', SID_C], 'chosen': True}]
-
-        self.assertIsNone(self.start(procs, self.a, reports=both))
+        reports = {BLOCK_A: [self.report(601)], BLOCK_B: [self.report(602)]}
+        self.assertIsNone(self.start(procs, self.a, reports=reports, expect_pending=True))
 
     def test_same_dir_ignores_a_report_from_a_live_pid_that_lost_its_tty(self):
-        detached = list(self.tui(self.a))
-        procs = {601: detached, 602: self.tui(self.a)}
+        procs = {601: self.tui(self.a), 602: self.tui(self.a)}
+        reports = {BLOCK_A: [self.report(601)], BLOCK_B: [self.report(602)]}
 
-        def reports(block):
-            detached[0] = '??'  # PID 601 loses its terminal after the initial TUI scan.
-            return [{'program': 'codex', 'owner': {'pid': 601 if block == BLOCK_A else 602, 'name': 'codex'},
-                     'command': ['codex', 'resume', SID_C], 'chosen': True}]
+        def detach():
+            procs[601] = ('??', '/opt/bin/codex', self.a)
+            self.probes(procs, self.DAEMON)
 
-        self.assertEqual(self.start(procs, self.a, reports=reports), BLOCK_B)
+        self.assertEqual(self.start(procs, self.a, reports=reports, before_report=detach), BLOCK_B)
 
     def test_cd_is_the_tui_dir(self):
         for opt in ('-C %s', '-C%s', '-C=%s', '--cd %s', '--cd=%s'):
@@ -1710,17 +1314,15 @@ class CodexPane(Base):
         target = os.path.join(self.a, 'my project')
         os.mkdir(target)
         procs = {601: self.tui(self.a, '/opt/bin/codex -C my project'), 602: self.tui(target)}
-        report = {'program': 'codex', 'owner': {'pid': 601, 'name': 'codex'},
-                  'command': ['codex', 'resume', SID_C], 'chosen': True}
-        self.assertEqual(self.start(procs, target, reports=lambda b: [report] if b == BLOCK_A else []), BLOCK_A)
-        self.assertIsNone(self.start(procs, target))
+        self.assertEqual(self.start(procs, target, reports={BLOCK_A: [self.report(601)]}), BLOCK_A)
+        self.assertIsNone(self.start(procs, target, expect_pending=True))
 
     def test_two_tuis_one_with_cd_to_the_session_dir(self):
         procs = {601: self.tui(self.a, '/opt/bin/codex --cd ' + self.b), 602: self.tui(self.a)}
         self.assertEqual(self.start(procs, self.b), BLOCK_A)
         self.assertEqual(self.start(procs, self.a), BLOCK_B)
         procs[602] = self.tui(self.b)
-        self.assertIsNone(self.start(procs, self.b), 'both start sessions in b')
+        self.assertIsNone(self.start(procs, self.b, expect_pending=True), 'both start sessions in b')
 
     def test_a_worktree_tui_never_matches(self):
         for opt in ('--worktree', '--worktree=x'):
@@ -1755,8 +1357,6 @@ class HookLog(Base):
 
     def setUp(self):
         super().setUp()
-        self.core = load_core(self.sb)
-        self.core.STATE = self.sb.state
         self.log = os.path.join(self.sb.state, '.hook-log')
 
     def notes(self):
@@ -1764,167 +1364,46 @@ class HookLog(Base):
             return [self.LINE.match(ln).group(1) for ln in f.read().splitlines()]
 
     def test_a_timeout_in_the_codex_hook_is_noted(self):
-        core, cwd = self.core, os.path.join(self.sb.home, 'work')
-        self.sb.write_records([row('501.1', T1, spid=501)], block=BLOCK_A)
+        self.sb.write_records([row('501.1', T1, spid=501)])
         before = self.sb.read_bytes()
-        calls = []
-
-        def run(cmd, **kw):
-            calls.append(cmd)
-            if cmd[0] == 'lsof':
-                raise subprocess.TimeoutExpired(cmd, kw.get('timeout'))
-            out = ' 601 /opt/bin/codex\n' if cmd[:2] == ['ps', '-A'] else '601 ttys001 /opt/bin/codex\n'
-            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr='')
-
-        stdin = io.StringIO(json.dumps({'session_id': SID_C, 'cwd': cwd}))
-        with mock.patch.object(core.subprocess, 'run', run), \
-                mock.patch.object(core, 'ancestors', lambda pid: [(900, 'zsh', '/bin/zsh')]), \
-                mock.patch.object(core.sys, 'platform', 'darwin'), \
-                mock.patch.object(core.sys, 'stdin', stdin):
-            self.assertEqual(core.hook('codex', 'start'), 0)
-        self.assertEqual(calls[-1][0], 'lsof', 'the timeout came from lsof')
-        self.assertEqual(self.notes(), ['hook codex start: TimeoutExpired'], 'no id, path or argv')
-        self.assertEqual(self.sb.read_bytes(), before, 'nothing recorded')
+        self.sb.fake('ps', '''#!/bin/sh
+if [ "$1" = -A ]; then echo '601 /opt/bin/codex'
+elif [ "$2" = pid=,tty=,args= ]; then echo '601 ttys001 /opt/bin/codex'
+fi
+''')
+        self.sb.fake('lsof', '#!/bin/sh\nexec sleep 10\n')
+        payload = json.dumps(dict(session_id=SID_C, cwd=self.sb.home))
+        self.assertEqual(self.sb.core('hook', 'codex', 'start', stdin=payload), (0, '', ''))
+        self.assertEqual(self.notes(), ['hook codex start: TimeoutExpired'])
+        self.assertEqual(self.sb.read_bytes(), before)
         self.assertEqual(os.stat(self.log).st_mode & 0o777, 0o600)
 
     def test_a_ps_timeout_is_noted(self):
-        core = self.core
-
-        def run(cmd, **kw):
-            raise subprocess.TimeoutExpired(cmd, kw.get('timeout'))
-
-        with mock.patch.object(core.subprocess, 'run', run):
-            self.assertIsNone(core.proc(12345))
+        self.sb.fake('ps', '#!/bin/sh\nexec sleep 10\n')
+        payload = json.dumps(dict(session_id=SID_C))
+        self.assertEqual(self.sb.core('hook', 'pi', 'start', stdin=payload), (0, '', ''))
         self.assertEqual(self.notes(), ['ps -o ppid=,comm=: TimeoutExpired'])
 
     def test_the_log_rotates_past_64_kb(self):
         os.makedirs(self.sb.state, mode=0o700, exist_ok=True)
-        old = 'x' * 70 + '\n'
-        with open(self.log, 'w') as f:
-            f.write(old * 1000)
-        self.core.note('one')
-        self.core.note('two')
-        self.assertEqual(self.notes(), ['one', 'two'])
-        with open(self.log + '.old') as f:
-            self.assertEqual(f.read(), old * 1000)
-        self.assertFalse(self.core.PANE_RE.fullmatch('.hook-log.old'), 'never read as a record')
+        old = ('x' * 70 + '\n') * 1000
+        Path(self.log).write_text(old)
+        for _ in range(2):
+            self.sb.core('hook', 'codex', 'start', stdin='{')
+        self.assertEqual(self.notes(), ['hook codex start: JSONDecodeError'] * 2)
+        self.assertEqual(Path(self.log + '.old').read_text(), old)
+        self.assertNotIn('xxxx', self.sb.core('ui', '-a')[2])
 
     def test_a_note_is_one_line(self):
-        self.core.note('hook codex st\nart')
-        self.assertEqual(self.notes(), ['hook codex st art'])
+        self.sb.core('hook', 'codex', 'st\nart', stdin='{')
+        self.assertEqual(self.notes(), ['hook codex st art: JSONDecodeError'])
 
     def test_a_note_never_raises(self):
-        blocker = os.path.join(self.sb.root, 'file')
-        open(blocker, 'w').close()
-        self.core.STATE = os.path.join(blocker, 'rxr')  # cannot be created
-        self.core.note('x')
-        self.assertFalse(os.path.exists(blocker + '/rxr'))
-        self.core.STATE = self.sb.state
-        self.core.note('bad \udcff byte')  # from argv, not UTF-8
-        self.assertEqual(self.notes(), ['bad ? byte'])
-
-
-# ---------------------------------------------------------------- lsof
-
-class Lsof(unittest.TestCase):
-    @unittest.skipUnless(shutil.which('lsof'), 'no lsof')
-    def test_cwds_of_a_real_process(self):
-        """-b -w leave the answer as it was, on this system's lsof."""
-        core = load_core()
-        d = os.path.realpath(tempfile.mkdtemp(prefix='rxr-test-cwd-', dir='/tmp'))
-        self.addCleanup(shutil.rmtree, d, True)
-        p = subprocess.Popen(stand_in(os.path.join(d, 'agent')), cwd=d)
-        self.addCleanup(p.wait)
-        self.addCleanup(p.kill)
-        self.assertEqual(core.cwds([p.pid]), {p.pid: d})
-
-
-# ---------------------------------------------------------------- pure helpers
-
-class Pure(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.core = load_core()
-
-    def test_native_resume(self):
-        nr = self.core.native_resume
-        yes = {
-            'claude --resume %s' % SID_A: ('claude', SID_A),
-            'claude -r %s' % SID_A: ('claude', SID_A),
-            'FOO=1 env claude --resume=%s' % SID_A: ('claude', SID_A),
-            'cd x && agy -r "%s"' % SID_B: ('agy', SID_B),
-            'agy --conversation %s' % SID_B: ('agy', SID_B),
-            'agy --conversation=%s' % SID_B: ('agy', SID_B),
-            'codex resume --yolo %s' % SID_C: ('codex', SID_C),
-            '/opt/x/bin/codex resume %s' % SID_C: ('codex', SID_C),
-        }
-        no = ['agy -c %s' % SID_B, 'claude --continue', 'codex resume --last',
-              'claude --resume %s --fork-session' % SID_A, 'echo agy -r %s' % SID_B,
-              'rxr resume %s' % SID_A, 'claude --resume notauuid', 'ls']
-        for cmd, want in yes.items():
-            self.assertEqual(nr(cmd), want, cmd)
-        for cmd in no:
-            self.assertIsNone(nr(cmd), cmd)
-        self.assertEqual(nr('rxr resume %s  # claude --resume %s' % (SID_A, SID_A)), None,
-                         'the comment of a resume line is not a command')
-
-    def test_mask(self):
-        m = self.core.mask
-        self.assertEqual(m('ls -la'), 'ls -la')
-        self.assertEqual(m('claude --resume %s' % SID_A), 'claude --resume %s' % SID_A)
-        self.assertEqual(m('export GITHUB_TOKEN=x'), 'export [arguments hidden]')
-        self.assertEqual(m('FOO=1 curl -u a:b https://x/' + 'A' * 24), 'curl [arguments hidden]')
-        self.assertEqual(m('mysql --password=hunter2'), 'mysql [arguments hidden]')
-
-    def test_mask_reads_stored_hidden_lines(self):
-        self.assertEqual(self.core.mask('export [hidden]'), 'export [arguments hidden]')
-
-    def test_program_of_argv(self):
-        p = self.core.program
-        self.assertEqual(p('node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js --resume x'), 'claude')
-        self.assertEqual(p('/usr/bin/node --no-warnings /home/u/.npm-global/bin/claude'), 'claude')
-        self.assertEqual(p('node /srv/app/server.js'), 'node')
-        self.assertEqual(p('/home/u/.codex/app-server-daemon/codex app-server'), '/home/u/.codex/app-server-daemon/codex')
-        self.assertEqual(p(''), '')
-
-    def test_linux_process_names(self):
-        core = self.core
-        table = {'ppid=,comm=': {1: '10 node', 2: '10 2.1.170', 3: '10 zsh', 4: '10 /bin/zsh'},
-                 'args=': {1: 'node /x/claude-code/cli.js', 2: '/home/u/.local/share/claude/versions/2.1.170',
-                           3: '-zsh', 4: '/bin/zsh -i'}}
-        calls = []
-
-        def fake_ps(pid, col):
-            calls.append((pid, col))
-            return table[col][pid]
-
-        with mock.patch.object(core, 'ps', fake_ps), mock.patch.object(core.sys, 'platform', 'linux'):
-            self.assertEqual([core.agent_of(core.proc(i)[1]) for i in (1, 2, 3)], ['claude', 'claude', None])
-            self.assertEqual(core.proc(3)[1], '-zsh')
-        calls.clear()
-        with mock.patch.object(core, 'ps', fake_ps), mock.patch.object(core.sys, 'platform', 'darwin'):
-            self.assertEqual(core.proc(4), (10, 'zsh', '/bin/zsh'))
-            self.assertEqual(core.proc(3), (10, 'zsh', 'zsh'))
-            self.assertEqual(core.agent_of(core.proc(2)[1]), 'claude')
-            self.assertEqual(core.agent_of(core.proc(1)[1]), 'claude', 'npm install on macOS')
-        self.assertEqual([c for c in calls if c[1] == 'args='], [(1, 'args=')], 'macOS: argv only for node')
-
-        ps_a = ' 10 /usr/local/bin/codex\n 11 /home/u/.codex/app-server-daemon/codex app-server\n 12 node /x/claude-code/cli.js\n'
-        done = subprocess.CompletedProcess([], 0, stdout=ps_a, stderr='')
-        with mock.patch.object(core.subprocess, 'run', return_value=done) as run, \
-                mock.patch.object(core.sys, 'platform', 'linux'):
-            self.assertEqual(core.codex_clis(), [10])
-            self.assertIn('pid=,args=', run.call_args[0][0])
-
-    def test_cmd_state_code_is_safe(self):
-        text, _ = self.core.cmd_state({'state': 'exit', 'code': '1\033]0;x\007'})
-        self.assertNotIn('\033', text)
-        self.assertNotIn('\007', text)
-        self.assertIn('exit code 1?]0;x?', text)
-
-    def test_when_is_seconds(self):
-        self.assertEqual(self.core.when(epoch('07:08:09')), '11-28 07:08:09')
-        self.assertEqual(self.core.when('-'), '-')
+        blocker = Path(self.sb.root, 'file')
+        blocker.touch()
+        env = {'XDG_STATE_HOME': str(blocker)}
+        self.assertEqual(self.sb.core('hook', 'codex', 'start', stdin='{', env=env), (0, '', ''))
+        self.assertFalse((blocker / 'rxr').exists())
 
 
 if __name__ == '__main__':

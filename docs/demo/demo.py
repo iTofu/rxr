@@ -29,7 +29,7 @@ import time
 import uuid
 
 REPO = os.environ.get('RXR_REPO') or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-SRC = os.path.join(REPO, 'src')
+CORE = os.path.join(REPO, 'target', 'release', 'rxr-core')
 
 # name: (tab, project dir under ~, agents whose session ids the pane gets)
 PANES = {
@@ -230,7 +230,8 @@ def init(root):
     write(os.path.join(p['zdot'], '.zshrc'), ZSHRC)
     # rxr speaks English whatever the locale; and today's gc stamp, so no background gc runs
     # mid-recording
-    subprocess.run([os.path.join(SRC, 'rxr-core'), 'config', 'set', 'lang', 'en'],
+    subprocess.run([CORE, 'install', 'build', p['lib'], p['lib']], env=pane_env(root, world, 'webapp'), check=True)
+    subprocess.run([CORE, 'config', 'set', 'lang', 'en'],
                    env=pane_env(root, world, 'webapp'), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     write(os.path.join(p['state'], 'rxr', '.gc-day'), time.strftime('%Y%m%d') + '\n')
     os.chmod(os.path.join(p['state'], 'rxr'), 0o700)
@@ -298,7 +299,7 @@ def pane_env(root, world, name, extra=None):
         'GIT_CONFIG_NOSYSTEM': '1',
         'DEMO_HUP_FILE': os.path.join(p['run'], name + '.hup'),
         'DEMO_PROMPT_LOG': os.path.join(p['run'], 'prompts.log'),
-        'DEMO_RXR_ZSH': os.path.join(SRC, 'rxr.zsh'), 'DEMO_RXR_CORE': os.path.join(SRC, 'rxr-core'),
+        'DEMO_RXR_ZSH': os.path.join(p['lib'], 'rxr.zsh'), 'DEMO_RXR_CORE': os.path.join(p['lib'], 'rxr-core'),
     }
     if 'TZ' in os.environ:   # render.sh's demo time zone: the clock reads 09:41
         env['TZ'] = os.environ['TZ']

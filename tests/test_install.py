@@ -1,19 +1,19 @@
-"""install.py on a fake HOME: idempotent, --dry-run, backups, exact uninstall, no config content in output."""
+"""rxr-core install and setup on a fake HOME, including upgrades, rollback and exact uninstall."""
 import glob
 import json
 import os
+from pathlib import Path
 import shlex
 import shutil
 import stat
-import subprocess
-import sys
 import unittest
 
-from helpers import CORE, INSTALL, REPO, Sandbox, write_json
+from helpers import CORE, REPO, Sandbox, write_json
 
 CANARY = 'canary-value-7f3e'  # stands in for anything secret inside a config file
-MODULES = ('rxr_agents.py', 'rxr_owners.py', 'rxr_pending.py')
-RUNTIME = ('rxr-core', 'rxr-opencode.ts', 'rxr.zsh', *MODULES)
+LEGACY_MODULES = ('rxr_agents.py', 'rxr_owners.py', 'rxr_pending.py')
+RUNTIME = ('rxr.zsh', 'rxr-opencode.ts', 'rxr-core')
+VERSION = 'rxr 0.3.0\n'
 
 CLAUDE = {'env': {'SOME_TOKEN': CANARY}, 'hooks': {
     'SessionStart': [{'matcher': 'startup', 'hooks': [{'type': 'command', 'command': 'echo other ' + CANARY}]}],
@@ -73,65 +73,61 @@ class Install(unittest.TestCase):
         self.assertFalse(os.path.exists(self.sb.data))
         self.assertFalse(os.path.exists(self.sb.state))
 
-    def test_isolated_core_has_its_modules_after_install_and_build(self):
+    def test_install_and_build_publish_the_binary_last(self):
         dest = os.path.join(self.sb.root, 'build')
         out = self.install()
         self.install('build', dest, dest)
-        for name in MODULES:
+        for name in ('rxr.zsh', 'rxr-opencode.ts'):
             self.assertLess(out.index(name), out.index('rxr-core'))
-            with open(os.path.join(self.sb.home, name), 'w') as f:
-                f.write('raise RuntimeError("loaded from the project")\n')
         for code in (self.sb.data, dest):
-            files = tree(code)
-            for name in MODULES:
-                with open(os.path.join(REPO, 'src', name), 'rb') as f:
-                    self.assertEqual(files[name], (f.read(), 0o644), name)
-            rc, out, err = self.sb.run([os.path.join(code, 'rxr-core'), 'version'],
-                                       env={'PYTHONPATH': self.sb.home})
-            self.assertEqual(rc, 0, err)
-            self.assertTrue(out.startswith('rxr '), out)
+            with self.subTest(code=code):
+                self.assertEqual(tree(code), expected_runtime(code))
 
-    def test_failed_module_copy_stops_before_core_and_config(self):
+    def test_failed_plugin_copy_stops_before_core_and_config(self):
         dest = os.path.join(self.sb.root, 'build')
         for code, args in ((dest, ('build', dest, dest)), (self.sb.data, ())):
             with self.subTest(code=code):
-                blocked = os.path.join(code, 'rxr_pending.py')
+                blocked = os.path.join(code, 'rxr-opencode.ts')
                 os.makedirs(blocked)
+                previous = tree(code)
                 rc, out, err = self.sb.install(*args)
                 self.assertEqual(rc, 1, (out, err))
-                self.assertIn('rxr_pending.py', err)
+                self.assertIn('rxr-opencode.ts', err)
                 self.assertFalse(os.path.lexists(os.path.join(code, 'rxr-core')))
+                self.assertEqual(tree(code), previous)
                 self.assertEqual(self.snapshot(), self.original)
+                self.assertFalse(os.path.exists(self.sb.state))
                 os.rmdir(blocked)
                 self.install(*args)
-                self.assertTrue(os.path.isfile(os.path.join(code, 'rxr-core')))
+                self.assertEqual(tree(code), expected_runtime(code))
 
     def test_partial_upgrade_keeps_previous_core(self):
         os.makedirs(os.path.join(self.sb.data, 'rxr-opencode.ts'))
         core = os.path.join(self.sb.data, 'rxr-core')
         with open(core, 'wb') as f:
             f.write(b'previous core\n')
+        previous = tree(self.sb.data)
         rc, out, err = self.sb.install()
         self.assertEqual(rc, 1, (out, err))
         self.assertIn('rxr-opencode.ts', err)
-        with open(core, 'rb') as f:
-            self.assertEqual(f.read(), b'previous core\n')
+        self.assertEqual(tree(self.sb.data), previous, 'roll back newly created files too')
         self.assertEqual(self.snapshot(), self.original)
 
-    def test_failed_upgrade_restores_the_previous_modules_and_entry_point(self):
+    def test_failed_upgrade_restores_the_previous_script_and_entry_point(self):
         self.install()
-        module = os.path.join(self.sb.data, 'rxr_agents.py')
-        with open(module, 'ab') as stream:
-            stream.write(b'\n# installed version\n')
+        script = Path(self.sb.data, 'rxr.zsh')
+        script.write_bytes(b'# previous version\n')
+        script.chmod(0o600)
         blocked = os.path.join(self.sb.data, 'rxr-opencode.ts')
         os.unlink(blocked)
         os.mkdir(blocked)
-        previous = tree(self.sb.data)
+        previous = tree(self.sb.home)
         rc, _, err = self.sb.install()
         self.assertEqual(rc, 1, err)
-        self.assertEqual(tree(self.sb.data), previous)
+        self.assertIn('rxr-opencode.ts', err)
+        self.assertEqual(tree(self.sb.home), previous)
         core = os.path.join(self.sb.data, 'rxr-core')
-        self.assertEqual(self.sb.run([core, 'version'])[0], 0)
+        self.assertEqual(self.sb.run([core, 'version']), (0, VERSION, ''))
 
     def test_install_is_idempotent_and_uninstall_exact(self):
         out = self.install()
@@ -321,30 +317,6 @@ class Install(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.stat(b).st_mode), 0o600)
         self.assertIn('backups kept: ~/.local/state/rxr/.backups/ (%d files)' % len(self.backups()), out)
         self.assertEqual(len(self.backups()), 8, 'uninstall leaves the backups')
-
-    def test_old_python_is_refused(self):
-        import contextlib
-        import importlib.machinery
-        import importlib.util
-        import io
-        import sys
-        from unittest import mock
-        from helpers import INSTALL
-        sys.dont_write_bytecode = True
-        with mock.patch.dict(os.environ, self.sb.env, clear=True):
-            loader = importlib.machinery.SourceFileLoader('rxr_install', INSTALL)
-            mod = importlib.util.module_from_spec(importlib.util.spec_from_loader('rxr_install', loader))
-            loader.exec_module(mod)
-            self.assertTrue(mod.python_ok())
-            mod.python_ok = lambda: False
-            err = io.StringIO()
-            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
-                rc = mod.main([])
-        self.assertEqual(rc, 1)
-        self.assertIn('Python 3.9 or newer', err.getvalue())
-        self.assertFalse(os.path.exists(self.sb.data))
-        self.assertFalse(os.path.exists(self.sb.state))
-        self.assertEqual(self.snapshot(), self.original)
 
     def test_failed_target_is_reported_and_others_go_on(self):
         with open(self.files['claude'], 'wb') as f:
@@ -593,98 +565,138 @@ class Install(unittest.TestCase):
         os.remove(cfg)
         self.assertNotIn('settings kept', self.install('uninstall'), 'no file, nothing to say')
 
-    # ------------------------------------------------------------ interpreter pin
+    def test_install_build_hooks_and_uninstall_without_python(self):
+        # No interpreter on PATH. Project files must never be imported by the runtime.
+        self.sb.env.update(PATH=self.sb.bin, PYTHONPATH=self.sb.home)
+        for name in LEGACY_MODULES:
+            Path(self.sb.home, name).write_text('raise RuntimeError("loaded from the project")\n')
+        dest = os.path.join(self.sb.root, 'build')
+        self.install()
+        self.install('build', dest, dest)
+        for core in (CORE, os.path.join(self.sb.data, 'rxr-core'), os.path.join(dest, 'rxr-core')):
+            with self.subTest(core=core):
+                with open(core, 'rb') as f:
+                    self.assertNotEqual(f.read(2), b'#!')
+                self.assertEqual(self.sb.run([core, 'version']), (0, VERSION, ''))
+                rc, out, err = self.sb.run([core, 'hook', 'agy', 'start'], stdin='{}')
+                self.assertEqual((rc, out), (0, '{}\n'), err)
+        self.install('uninstall')
+        self.assertFalse(os.path.exists(self.sb.data))
+        self.assertEqual(self.snapshot(), self.original)
 
-    def first_line(self):
-        with open(os.path.join(self.sb.data, 'rxr-core'), 'rb') as f:
-            return f.read().split(b'\n', 1)
+    def test_broken_python_shims_are_never_invoked(self):
+        for name in ('python', 'python3'):
+            self.sb.fake(name, '#!/bin/sh\necho "$0" >> "$HOME/shim.log"\nexit 127\n')
+        self.install()
+        cmd = self.json('agy')['rxr']['SessionStart'][0]['command']
+        self.assertEqual(self.sb.run(shlex.split(cmd), stdin='{}'), (0, '{}\n', ''))
+        self.install('uninstall')
+        self.assertFalse(os.path.exists(os.path.join(self.sb.home, 'shim.log')))
 
-    @unittest.skipUnless(os.access('/usr/bin/python3', os.X_OK), 'needs /usr/bin/python3')
-    def test_python_pin(self):
-        with open(CORE, 'rb') as f:
-            src_first, src_rest = f.read().split(b'\n', 1)
-        self.assertEqual(src_first, b'#!/usr/bin/env -S python3 -IB')
-        out = self.install('--python', '/usr/bin/python3')
-        self.assertIn('#!/usr/bin/python3', out)
-        self.assertEqual(self.first_line(), [b'#!/usr/bin/python3 -IB', src_rest], 'only the first line differs')
-        installed = self.snapshot()
-
-        for args in (('--python', '/usr/bin/python3'), ('--python=/usr/bin/python3', '--dry-run')):
-            out = self.install(*args)
-            self.assertNotIn('add', out.replace('already', ''), 'same interpreter: nothing to do')
-            self.assertNotIn('update', out)
-        self.assertEqual(self.snapshot(), installed)
-
-        link = os.path.join(self.sb.root, 'pins', 'python3')  # a symlink is pinned as given, never resolved
-        os.makedirs(os.path.dirname(link))
-        os.symlink('/usr/bin/python3', link)  # keeps the name: /usr/bin/python3 dispatches on it
-        out = self.install('--python', link, '--dry-run')
+    def test_upgrade_replaces_only_the_old_entry_point(self):
+        self.install()
+        installed = tree(self.sb.home)
+        core = Path(self.sb.data, 'rxr-core')
+        core.write_bytes(b'#!/missing/python3 -IB\n')
+        previous = tree(self.sb.home)
+        out = self.install('--dry-run')
         self.assertEqual([ln.split()[0] for ln in out.splitlines() if 'would' in ln], ['~/.local/share/rxr/rxr-core'])
-        out = self.install('--python', link)
-        self.assertEqual(self.first_line()[0], b'#!' + link.encode() + b' -IB')
+        self.assertEqual(tree(self.sb.home), previous)
+        out = self.install()
         self.assertEqual([ln.split()[0] for ln in out.splitlines() if 'updated' in ln], ['~/.local/share/rxr/rxr-core'])
-        self.assertEqual(self.snapshot(), installed, 'hook commands and ~/.zshrc do not change')
-        rc, out, err = self.sb.run([os.path.join(self.sb.data, 'rxr-core'), 'version'])
-        self.assertEqual((rc, out), (0, 'rxr 0.2.0\n'), err)
+        self.assertNotIn('approve', out)
+        self.assertEqual(tree(self.sb.home), installed, 'hooks, backups and ~/.zshrc stay in place')
+        self.assertEqual(self.sb.run([str(core), 'version']), (0, VERSION, ''))
+        for args in ((), ('--dry-run',)):
+            out = self.install(*args)
+            self.assertNotIn('add', out.replace('already', ''))
+            self.assertNotIn('update', out)
+            self.assertEqual(tree(self.sb.home), installed)
 
-    def test_python_default_is_the_running_interpreter(self):
-        rc, out, err = self.sb.run([sys.executable, '-IB', os.path.join(REPO, 'install.py')], block=None)
-        self.assertEqual(rc, 0, err)
-        probe = subprocess.run([sys.executable, '-IB', '-c', 'import sys; print(sys.executable)'],
-                               capture_output=True, text=True, env=self.sb.env).stdout.strip()
-        self.assertEqual(self.first_line()[0], ('#!%s -IB' % probe).encode())
+    def legacy_runtime(self):
+        data = Path(self.sb.data)
+        (data / 'rxr-core').write_bytes(b'#!/missing/python3 -IB\n')
+        (data / 'rxr.zsh').write_bytes(b'# previous release\n')
+        (data / 'rxr-opencode.ts').write_bytes(b'// rxr: previous release\n')
+        for name in LEGACY_MODULES:
+            (data / name).write_bytes(b'# previous release\n')
+        return data
 
-    def test_pinned_core_ignores_python3_on_path(self):
-        """A project whose version manager names a Python that is not installed: `python3` on PATH fails there."""
-        self.sb.fake('python3', '#!/bin/sh\necho "shim: version 3.0.1 is not installed" >&2\nexit 127\n')
-        rc, out, err = self.sb.run([CORE, 'version'])
-        self.assertNotEqual(rc, 0, 'the env shebang hits the broken python3')
-        rc, out, err = self.sb.run([sys.executable, '-IB', os.path.join(REPO, 'install.py'),
-                                    '--python', sys.executable], block=None)
-        self.assertEqual(rc, 0, err)
-        rc, out, err = self.sb.run([os.path.join(self.sb.data, 'rxr-core'), 'version'])
-        self.assertEqual((rc, out), (0, 'rxr 0.2.0\n'), err)
-        rc, out, err = self.sb.run([os.path.join(self.sb.data, 'rxr-core'), 'hook', 'agy', 'start'], stdin='{}')
-        self.assertEqual((rc, out), (0, '{}\n'), err)
+    def test_failed_legacy_cleanup_restores_the_old_runtime_then_upgrade_retries(self):
+        self.install()
+        installed = tree(self.sb.home)
+        data = self.legacy_runtime()
+        # Fail after publishing the new binary and retiring the first two modules.
+        blocked = data / 'rxr_pending.py'
+        blocked.unlink()
+        blocked.mkdir()
+        previous = tree(self.sb.home)
+        rc, out, err = self.sb.install()
+        self.assertEqual(rc, 1, (out, err))
+        self.assertIn(blocked.name, err)
+        self.assertEqual(tree(self.sb.home), previous)
 
-    def test_bad_python_is_refused(self):
-        not_exec = os.path.join(self.sb.root, 'python-not-exec')
-        with open(not_exec, 'w') as f:
-            f.write('#!/bin/sh\n')
-        old = self.sb.fake('python3.8', '#!/bin/sh\necho 3.8\n')
-        junk = self.sb.fake('not-python', '#!/bin/sh\necho hello\n')
-        spaced = os.path.join(self.sb.root, 'a dir', 'python3')
-        os.makedirs(os.path.dirname(spaced))
-        os.symlink(sys.executable, spaced)
-        for arg, needle in ((not_exec, 'cannot use'), (os.path.join(self.sb.root, 'nope'), 'cannot use'),
-                            ('no-such-python-xyz', 'cannot use'), (junk, 'cannot use'), (spaced, 'cannot use'),
-                            (old, 'needs Python 3.9 or newer, %s is 3.8' % old), ('', 'cannot use')):
-            rc, out, err = self.sb.install('--python', arg)
-            self.assertEqual(rc, 1, arg)
-            self.assertIn(needle, err, arg)
-            self.assertEqual(out, '', arg)
-        rc, out, err = self.sb.install('--python', 'python3.8', '--dry-run')  # a bare name: looked up on PATH
-        self.assertIn('%s is 3.8' % old, err)
+        blocked.rmdir()
+        blocked.write_bytes(b'# previous release\n')
+        previous = tree(self.sb.home)
+        out = self.install('--dry-run')
+        self.assertCountEqual([os.path.basename(line.split()[0]) for line in out.splitlines()
+                               if 'would remove' in line], LEGACY_MODULES)
+        self.assertEqual(tree(self.sb.home), previous)
+        out = self.install()
+        self.assertNotIn('approve', out)
+        self.assertEqual(tree(self.sb.home), installed)
+        self.assertEqual(self.sb.run([str(data / 'rxr-core'), 'version']), (0, VERSION, ''))
+
+    def test_uninstall_removes_legacy_python_files_and_keeps_user_files(self):
+        self.install()
+        data = self.legacy_runtime()
+        user_file = data / 'mine.py'
+        user_file.write_bytes(b'# user file\n')
+        user_file.chmod(0o600)
+        previous = tree(self.sb.home)
+        self.install('uninstall', '--dry-run')
+        self.assertEqual(tree(self.sb.home), previous)
+        self.install('uninstall')
+        self.assertEqual(tree(self.sb.data), {'mine.py': (b'# user file\n', 0o600)})
+        self.assertEqual(self.snapshot(), self.original)
+
+    def test_legacy_python_options_do_not_probe_or_pin_an_interpreter(self):
+        shim = self.sb.fake('python3', '#!/bin/sh\necho called >> "$HOME/shim.log"\nexit 127\n')
+        self.install('--python', shim)
+        self.assertEqual(tree(self.sb.data), expected_runtime(self.sb.data))
+        installed = tree(self.sb.home)
+        out = self.install('--python=python3', '--dry-run')
+        self.assertNotIn('would', out)
+        self.assertEqual(tree(self.sb.home), installed)
+        dest = os.path.join(self.sb.root, 'build')
+        self.install('build', dest, dest, '--python', shim)
+        self.assertEqual(tree(dest), expected_runtime(dest))
+        self.assertFalse(os.path.exists(os.path.join(self.sb.home, 'shim.log')))
+
+    def test_invalid_python_options_are_rejected_before_writing(self):
+        for args in (('--python',), ('uninstall', '--python', 'python3'), ('setup', '--python=python3')):
+            with self.subTest(args=args):
+                rc, out, err = self.sb.install(*args)
+                self.assertEqual((rc, out), (2, ''), err)
+                self.assertIn('usage', err)
         self.assertEqual(self.snapshot(), self.original)
         self.assertFalse(os.path.exists(self.sb.data))
         self.assertFalse(os.path.exists(self.sb.state))
-        for args in (('--python',), ('uninstall', '--python', sys.executable)):
-            rc, out, err = self.sb.install(*args)
-            self.assertEqual(rc, 2, args)
-            self.assertIn('usage', err)
 
     @unittest.skipUnless(shutil.which('make'), 'needs make')
-    def test_makefile_pins_only_a_given_python(self):
-        def plan(*args, env=None):
-            e = {k: v for k, v in self.sb.env.items()}
-            e.update(env or {})
-            return subprocess.run(['make', '-s', '-n', '-C', REPO] + list(args), capture_output=True,
-                                  text=True, env=e).stdout
-        self.assertNotIn('--python', plan('install'))
-        self.assertIn("python3 -B install.py \n", plan('install'))
-        self.assertIn("/usr/bin/python3 -B install.py --python '/usr/bin/python3'", plan('install', 'PYTHON=/usr/bin/python3'))
-        self.assertIn("--python '/opt/py' --dry-run", plan('dry-run', env={'PYTHON': '/opt/py'}))
-        self.assertNotIn('--python', plan('uninstall', 'PYTHON=/usr/bin/python3'))
+    def test_makefile_builds_and_runs_the_release_installer(self):
+        for target, args in (('install', []), ('dry-run', ['--dry-run']), ('uninstall', ['uninstall'])):
+            with self.subTest(target=target):
+                rc, out, err = self.sb.run(['make', '-s', '-n', '-B', '-C', REPO, target, 'PYTHON=/missing/python'],
+                                           block=None)
+                self.assertEqual(rc, 0, err)
+                self.assertNotIn('python', out.lower())
+                self.assertNotIn('install.py', out)
+                commands = [shlex.split(line) for line in out.splitlines() if line.strip()]
+                self.assertIn(['cargo', 'build', '--release', '--locked'], commands[:-1])
+                self.assertEqual(os.path.normpath(commands[-1][0]), 'target/release/rxr-core')
+                self.assertEqual(commands[-1][1:], ['install', *args])
 
     def test_bad_arguments(self):
         rc, out, err = self.sb.install('frobnicate')
@@ -999,6 +1011,18 @@ def tree(root, skip=()):
     return out
 
 
+def expected_runtime(code):
+    """The packaged files and modes, with the plugin pointing at the stable runtime path."""
+    src = Path(REPO, 'src')
+    plugin = (src / 'rxr-opencode.ts').read_bytes()
+    core = json.dumps(os.path.join(code, 'rxr-core')).encode()
+    return {
+        'rxr.zsh': ((src / 'rxr.zsh').read_bytes(), 0o644),
+        'rxr-opencode.ts': (plugin.replace(b'"@RXR_CORE@"', core), 0o644),
+        'rxr-core': (Path(CORE).read_bytes(), 0o755),
+    }
+
+
 def home_with_agents(sb):
     """Every agent installed, each with a config of the user's own where it has one."""
     h = sb.home
@@ -1077,8 +1101,8 @@ class MakeInstallUnchanged(unittest.TestCase):
 
 
 class Setup(unittest.TestCase):
-    """`rxr setup` of a Homebrew install, laid out the way the formula does it: install.py
-    build writes the code into a versioned keg (Cellar/rxr/<version>/libexec) reached
+    """`rxr setup` of a Homebrew install, laid out the way the formula does it: `rxr-core
+    install build` writes the code into a versioned keg (Cellar/rxr/<version>/libexec) reached
     through opt/rxr, a symlink that brew moves on upgrade. Setup names opt/, never the keg,
     copies nothing, and --remove takes back exactly what it added, leaving the code."""
 
@@ -1098,12 +1122,7 @@ class Setup(unittest.TestCase):
         """brew install / upgrade: a new keg, opt/rxr pointed at it, the old keg deleted."""
         keg = os.path.join(self.prefix, 'Cellar', 'rxr', version)
         lib = os.path.join(keg, 'libexec')
-        os.makedirs(lib)
-        shutil.copy2(INSTALL, lib)
-        shutil.copytree(os.path.join(REPO, 'src'), os.path.join(lib, 'src'),
-                        ignore=shutil.ignore_patterns('__pycache__'))
-        rc, out, err = self.sb.run([sys.executable, '-IB', os.path.join(lib, 'install.py'), 'build',
-                                    lib, self.opt, '--python', sys.executable], block=None)
+        rc, out, err = self.sb.install('build', lib, self.opt)
         self.assertEqual((rc, out, err), (0, '', ''))
         link = os.path.dirname(self.opt)
         old = os.path.realpath(link) if os.path.islink(link) else None
@@ -1118,17 +1137,16 @@ class Setup(unittest.TestCase):
         got, out, err = self.sb.run([self.core, 'setup'] + list(args), block=None)
         self.assertEqual(got, rc, err)
         self.assertNotIn(CANARY, out + err, 'config content must never be printed')
+        if rc:
+            self.assertEqual(out, '')
+            return err
         return out + err
 
     def test_build_renders_for_the_stable_name(self):
         lib = os.path.join(self.keg, 'libexec')
-        with open(os.path.join(lib, 'rxr-core'), 'rb') as f:
-            self.assertEqual(f.readline(), ('#!%s -IB\n' % sys.executable).encode())
-        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(lib, 'rxr-core')).st_mode), 0o755)
+        self.assertEqual(tree(lib), expected_runtime(self.opt))
         with open(os.path.join(lib, 'rxr-opencode.ts'), encoding='utf-8') as f:
             self.assertIn('const RXR_CORE = %s;' % json.dumps(self.core), f.read())
-        with open(os.path.join(lib, 'rxr.zsh'), 'rb') as f, open(os.path.join(REPO, 'src', 'rxr.zsh'), 'rb') as g:
-            self.assertEqual(f.read(), g.read())
 
     def test_setup_names_the_stable_dir_and_copies_nothing(self):
         out = self.setup_()
@@ -1184,7 +1202,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(tree(self.sb.home, skip=('.local',)), self.original,
                          'everything but the backups and records in ~/.local/state is as before')
         self.assertFalse(os.path.exists(os.path.join(self.sb.state, 'install-manifest.json')))
-        self.assertCountEqual(os.listdir(self.opt), ('install.py', 'src', *RUNTIME))
+        self.assertEqual(tree(self.opt), expected_runtime(self.opt))
         out = self.setup_('--remove')
         self.assertNotIn('removed', out)
         self.assertEqual(tree(self.sb.home, skip=('.local',)), self.original)
@@ -1221,8 +1239,9 @@ class Setup(unittest.TestCase):
         self.assertEqual(tree(self.sb.home), self.original)
 
     def test_setup_usage(self):
-        rc, out, err = self.sb.run([self.core, 'setup', '--bogus'], block=None)
-        self.assertEqual((rc, out, err), (2, '', 'usage: rxr setup [--remove] [--dry-run]\n'))
+        for args in (['--bogus'], ['--python', 'python3'], ['x']):
+            rc, out, err = self.sb.run([self.core, 'setup', *args], block=None)
+            self.assertEqual((rc, out, err), (2, '', 'usage: rxr setup [--remove] [--dry-run]\n'), args)
         self.assertEqual(tree(self.sb.home), self.original)
 
     def test_help_names_the_stable_dir(self):
@@ -1231,24 +1250,25 @@ class Setup(unittest.TestCase):
         self.assertIn('Scripts: %s/ ' % self.opt, err)
         self.assertNotIn('Cellar', err)
 
-    def test_setup_needs_the_built_code(self):
-        rc, out, err = self.sb.run([sys.executable, '-IB', INSTALL, 'setup'], block=None)
-        self.assertEqual(rc, 1)
+    def test_setup_needs_the_built_zsh_script(self):
+        os.remove(os.path.join(self.opt, 'rxr.zsh'))
+        err = self.setup_(rc=1)
+        self.assertIn('rxr.zsh', err)
         self.assertIn('is missing', err)
         self.assertIn('make install', err)
         self.assertEqual(tree(self.sb.home), self.original)
 
-    def test_setup_rejects_a_missing_built_module(self):
-        os.remove(os.path.join(self.opt, 'rxr_owners.py'))
-        script = os.path.join(self.opt, 'install.py')
-        rc, out, err = self.sb.run([sys.executable, '-IB', script, 'setup'], block=None)
-        self.assertEqual(rc, 1, (out, err))
-        self.assertIn('rxr_owners.py', err)
+    def test_setup_rejects_a_missing_built_plugin(self):
+        os.remove(os.path.join(self.opt, 'rxr-opencode.ts'))
+        err = self.setup_(rc=1)
+        self.assertIn('rxr-opencode.ts', err)
+        self.assertIn('is missing', err)
         self.assertEqual(tree(self.sb.home), self.original)
 
     def test_bad_arguments(self):
-        for args in (['--remove'], ['uninstall', '--remove'], ['setup', '--python', sys.executable],
-                     ['setup', 'x'], ['build', 'rel', self.opt], ['build', self.opt], ['build', self.opt, self.opt, '--dry-run']):
+        for args in (['--remove'], ['uninstall', '--remove'], ['setup', '--python', 'python3'], ['setup', 'x'],
+                     ['build', 'rel', self.opt], ['build', self.opt, 'rel'], ['build', self.opt],
+                     ['build', self.opt, self.opt, '--dry-run']):
             rc, out, err = self.sb.install(*args)
             self.assertEqual(rc, 2, args)
             self.assertIn('usage', err)
