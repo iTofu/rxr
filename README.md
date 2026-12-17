@@ -108,7 +108,7 @@ The installer skips an agent whose directory (`~/.claude`, `~/.codex`, `~/.gemin
 
 Codex ignores new hooks until you approve them: after installing, open Codex, run `/hooks`, and approve the rxr entries. The installer reminds you whenever it changes the Codex hooks.
 
-When Codex runs through a shared server, rxr matches interactive terminals by working directory, including `-C` and `--cd` paths with spaces. If several terminals match, rxr briefly retries Rex's `program_resume_records` query in the background. It records the session only when the PID and session ID in the OSC 7577 reports identify a single pane. rxr builds the resume command from the ID.
+When Codex runs through a shared server, rxr matches interactive terminals by working directory, including `-C` and `--cd` paths with spaces. If several terminals match, rxr queries Rex's `program_resume_records` in the background. A new session may first report when its first turn ends. While Rex shows a candidate process working or waiting for input without a resume record, rxr listens for resume events and periodically checks again. It records the session only when the PID and session ID in the OSC 7577 reports identify a single pane. rxr builds the resume command from the ID.
 
 Older versions of Codex or Rex may lack these reports. A shared TUI started with `--worktree` may also be hard to locate by directory. If you see only a plain command, run `rxr resume <full session ID>` in the original directory. rxr also recognizes a typed `codex resume <ID>` from the command line.
 

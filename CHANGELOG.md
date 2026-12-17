@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.3 - 2026-12-18
+
+- Codex sessions in the same directory can report their ID after a long first
+  turn. rxr now listens for resume events and rechecks while Rex shows a
+  candidate working or waiting for input. It verifies the process, pane and
+  session again before updating history.
+- The background matcher receives the directory from the hook. This fixes
+  matching on macOS when the detached process cannot read its working directory.
+
 ## 0.1.2 - 2026-12-16
 
 - When only the shared Codex server holds a session open, rxr calls `codex resume`

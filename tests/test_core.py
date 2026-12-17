@@ -1395,13 +1395,15 @@ class CodexPane(Base):
         os.makedirs(self.b)
         os.symlink(self.b, os.path.join(self.sb.home, 'b-link'))
 
-    def start(self, procs, cwd, hook_chain=DAEMON, reports=None):
+    def start(self, procs, cwd, hook_chain=DAEMON, reports=None, status=None, wait=None):
         """procs: {pid: (tty, args, cwd)}; pid 60x / 70x runs under shell 50x. Starts
         from fresh records, so each call shows only where this one recorded."""
         self.sb.write_records([row('501.1', T1, spid=501)], block=BLOCK_A)
-        self.sb.write_records([row('502.1', T1, spid=502)], block=BLOCK_B)
+        self.sb.write_records([row('502.1', T1, spid=502, state='run', code='-', cmd='codex', n=2)], block=BLOCK_B)
         core = load_core(self.sb)
         core.STATE = self.sb.state
+        if wait:
+            core.wait_for_codex = wait
         table = dict(procs)
         table[800] = ('??', '/u/.codex/app-server-daemon/codex app-server', '/')
 
@@ -1420,6 +1422,10 @@ class CodexPane(Base):
                 block = cmd[cmd.index('-b') + 1]
                 self.assertEqual(cmd[cmd.index('-s') + 1], block)
                 out = json.dumps({'records': reports(block) if reports else []})
+            elif 'program_status' in cmd:
+                block = cmd[cmd.index('-b') + 1]
+                self.assertEqual(cmd[cmd.index('-s') + 1], block)
+                out = json.dumps({'records': status(block) if status else []})
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr='')
 
         def ancestors(pid):
@@ -1428,16 +1434,25 @@ class CodexPane(Base):
             return [(pid, 'codex', '/opt/bin/codex'), (500 + pid % 10, 'zsh', '/bin/zsh')]
 
         def worker(cmd, **kw):
+            if 'events' in cmd:
+                raise FileNotFoundError('exercise the fallback without an event stream')
             self.assertTrue(kw['start_new_session'])
-            self.assertEqual(kw['cwd'], cwd)
-            with mock.patch.object(os, 'getcwd', return_value=cwd):
+            # macOS can deny getcwd() in Documents after the hook detaches.
+            with mock.patch.dict(os.environ, kw['env']), mock.patch.object(os, 'getcwd', side_effect=PermissionError):
                 core.main(cmd[3:])
+
+        self.elapsed = 0
+
+        def sleep(seconds):
+            self.elapsed += seconds
+            self.assertLess(self.elapsed, 3000, 'stop when the matching TUI goes idle')
 
         stdin = io.StringIO(json.dumps({'session_id': SID_C, 'cwd': cwd}))
         with mock.patch.object(core.subprocess, 'run', run), \
                 mock.patch.object(core.subprocess, 'Popen', worker), \
                 mock.patch.object(core, 'alive', lambda pid: pid in table), \
-                mock.patch.object(core.time, 'sleep'), \
+                mock.patch.object(core.time, 'sleep', sleep), \
+                mock.patch.object(core.time, 'monotonic', lambda: self.elapsed), \
                 mock.patch.object(core, 'ancestors', ancestors), \
                 mock.patch.object(core.os, 'getppid', return_value=900), \
                 mock.patch.object(core.sys, 'platform', 'darwin'), \
@@ -1486,6 +1501,103 @@ class CodexPane(Base):
 
     def test_two_tuis_in_the_same_dir_are_skipped(self):
         self.assertIsNone(self.start({601: self.tui(self.a), 602: self.tui(self.a)}, self.a))
+        self.assertLessEqual(self.elapsed, 120)
+
+    def test_same_dir_restart_prefills_the_session_when_the_worker_cannot_read_cwd(self):
+        procs = {601: self.tui(self.b), 602: self.tui(self.b)}
+        report = {'program': 'codex', 'owner': {'pid': 602, 'name': 'codex'},
+                  'command': ['codex', 'resume', SID_C], 'chosen': True}
+
+        def after_first_turn(block):
+            return [report] if block == BLOCK_B and self.elapsed >= 18 else []
+
+        self.assertEqual(self.start(procs, self.b, reports=after_first_turn), BLOCK_B)
+        record, = self.sb.read_rows(BLOCK_B)
+        self.assertEqual(record[0], '502.1')
+        self.assertEqual(record[5:10], ['codex', SID_C, '502', '602', self.b])
+        for command in ('boot', 'ui'):
+            rc, out, err = self.sb.core(command, block=BLOCK_B)
+            self.assertEqual(rc, 0, err)
+            self.assertIn('Z\trxr resume ' + SID_C, out)
+
+    def test_same_dir_first_report_after_a_38_minute_turn_survives_normal_exit(self):
+        procs = {601: self.tui(self.b), 602: self.tui(self.b)}
+        owner = {'pid': 602, 'name': 'codex'}
+
+        def status(block):
+            if block == BLOCK_A:
+                return []
+            state = 'blocked' if self.elapsed < 300 else 'working'
+            if self.elapsed >= 2278:
+                state = 'done'
+            return [{'app': 'codex', 'state': state, 'owner': owner}]
+
+        def reports(block):
+            if block != BLOCK_B or self.elapsed < 2278:
+                return []
+            return [{'program': 'codex', 'owner': owner, 'command': ['codex', 'resume', SID_C], 'chosen': True}]
+
+        self.assertEqual(self.start(procs, self.b, reports=reports, status=status), BLOCK_B)
+        script = 'source "$1"; _rxr_finish 502.1 0'
+        rc, _, err = self.sb.run(['/bin/zsh', '-fic', script, 'zsh', self.sb.zsh_src], block=BLOCK_B)
+        self.assertEqual(rc, 0, err)
+        record, = self.sb.read_rows(BLOCK_B)
+        self.assertEqual(record[3:7], ['exit', '0', 'codex', SID_C])
+        self.assertIn('Z\trxr resume ' + SID_C, self.sb.core('ui', block=BLOCK_B)[1])
+        self.assertNotIn('Z\t', self.sb.core('boot', block=BLOCK_B)[1])
+
+    def test_same_dir_status_cannot_identify_a_session_or_keep_a_stale_worker(self):
+        procs = {601: self.tui(self.a), 602: self.tui(self.a)}
+
+        def status(block):
+            if block == BLOCK_A:
+                return []
+            pid = 602 if self.elapsed < 240 else 603
+            return [{'app': 'codex', 'state': 'working', 'owner': {'pid': pid, 'name': 'codex'}}]
+
+        self.assertIsNone(self.start(procs, self.a, status=status))
+        self.assertGreaterEqual(self.elapsed, 240)
+        self.assertLess(self.elapsed, 340)
+
+    def test_same_dir_busy_pane_with_another_report_does_not_prolong_the_search(self):
+        procs = {601: self.tui(self.a), 602: self.tui(self.a)}
+        owner = {'pid': 601, 'name': 'codex'}
+        other = {'program': 'codex', 'owner': owner, 'command': ['codex', 'resume', SID_A], 'chosen': True}
+
+        def status(block):
+            return [{'app': 'codex', 'owner': owner, 'state': 'working'}] if block == BLOCK_A else []
+
+        self.assertIsNone(self.start(procs, self.a, reports=lambda b: [other] if b == BLOCK_A else [], status=status))
+        self.assertLessEqual(self.elapsed, 120)
+
+    def test_same_dir_waits_for_a_report_before_the_first_minute_is_up(self):
+        procs = {601: self.tui(self.a), 602: self.tui(self.a)}
+        owner = {'pid': 602, 'name': 'codex'}
+
+        def status(block):
+            return [{'app': 'codex', 'state': 'working', 'owner': owner}] if block == BLOCK_B else []
+
+        def reports(block):
+            if block == BLOCK_B and 18 <= self.elapsed < 20:
+                return [{'program': 'codex', 'owner': owner, 'command': ['codex', 'resume', SID_C], 'chosen': True}]
+            return []
+
+        def wait(blocks, seconds):
+            self.assertEqual(blocks, [BLOCK_B])
+            self.assertLess(self.elapsed, 18)
+            self.elapsed = min(self.elapsed + seconds, 18)
+
+        self.assertEqual(self.start(procs, self.a, reports=reports, status=status, wait=wait), BLOCK_B)
+
+    def test_resume_event_wakes_a_long_wait_and_closes_the_listener(self):
+        core = load_core(self.sb)
+        event = {'type': 'session_event', 'payload': {'event': {'type': 'block_event', 'payload': {
+            'block_id': BLOCK_B, 'name': 'program_resume_changed'}}}}
+        self.sb.fake('rex', '#!/bin/sh\necho \'%s\'\nexec sleep 10\n' % json.dumps(event))
+        started = time.monotonic()
+        with mock.patch.dict(os.environ, self.sb.env):
+            core.wait_for_codex([BLOCK_B], 5)
+        self.assertLess(time.monotonic() - started, 3)
 
     def test_same_dir_uses_the_session_reported_by_that_panes_tui(self):
         procs = {601: self.tui(self.a), 602: self.tui(self.a)}
@@ -1537,6 +1649,20 @@ class CodexPane(Base):
         self.assertIsNone(self.start(procs, self.a, reports=delayed))
         self.assertGreater(len(attempts), 1)
         self.assertEqual(self.sb.read_rows(BLOCK_B), [r.split('\t') for r in rows])
+
+    def test_same_dir_late_report_cannot_replace_a_new_session_in_the_same_tui(self):
+        procs = {601: self.tui(self.a), 602: self.tui(self.a)}
+        newer = row('502.1', T1, spid=502, apid=602, state='run', code='-', kind='codex', sid=SID_A)
+
+        def delayed(block):
+            if block != BLOCK_B or self.elapsed < 18:
+                return []
+            self.sb.write_records([newer], block)
+            return [{'program': 'codex', 'owner': {'pid': 602, 'name': 'codex'},
+                     'command': ['codex', 'resume', SID_C], 'chosen': True}]
+
+        self.assertIsNone(self.start(procs, self.a, reports=delayed))
+        self.assertEqual(self.sb.read_rows(BLOCK_B), [newer.split('\t')])
 
     def test_same_dir_conflicting_reports_are_skipped(self):
         procs = {601: self.tui(self.a), 602: self.tui(self.a)}

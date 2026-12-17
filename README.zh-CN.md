@@ -108,7 +108,7 @@ $ rxr resume 3f2a9c1e-…  # claude --resume 3f2a9c1e-…
 
 Codex 在你批准之前不会执行新加的 hook：装完后打开 Codex，运行 `/hooks`，批准 rxr 的条目。每次安装脚本改动了 Codex 的 hook，都会提醒你这一步。
 
-Codex 使用共享后台进程时，rxr 按工作目录查找交互式终端，也支持 `-C` 和 `--cd` 指定的含空格目录。多个终端匹配时，rxr 在后台向 Rex 查询 `program_resume_records` 并短暂重试。只有 OSC 7577 上报的进程号和会话 ID 能唯一确定窗格时才记录。接回命令由 rxr 根据 ID 生成。
+Codex 使用共享后台进程时，rxr 按工作目录查找交互式终端，也支持 `-C` 和 `--cd` 指定的含空格目录。多个终端匹配时，rxr 在后台向 Rex 查询 `program_resume_records`。新会话可能到首轮结束才上报。只要 Rex 显示候选进程仍在工作或等待用户确认，且该进程尚未上报会话，rxr 就继续等待恢复事件并定期复查。只有 OSC 7577 上报的进程号和会话 ID 能唯一确定窗格时才记录。接回命令由 rxr 根据 ID 生成。
 
 旧版 Codex 或 Rex 可能缺少这项上报。`--worktree` 启动的共享终端也可能无法按目录定位。若列表里只有普通命令，可以在原目录执行 `rxr resume <完整会话 ID>`。直接敲的 `codex resume <ID>` 也能从命令行识别。
 

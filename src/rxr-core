@@ -46,13 +46,14 @@ import glob
 import json
 import os
 import re
+import select
 import subprocess
 import sys
 import time
 import unicodedata
 import zlib
 
-VERSION = '0.1.2'
+VERSION = '0.1.3'
 HOME = os.path.expanduser('~')
 
 
@@ -894,9 +895,11 @@ def codex_hook(event, sid, cwd, data):
     if len(tuis) > 1:
         # The first turn can materialize the rollout only after SessionStart returns.
         # Let the TUI publish its resume record without blocking that turn.
+        # A detached worker may not have permission to read the project directory
+        # (even getcwd() can fail on macOS). It only needs the path for matching.
         subprocess.Popen([sys.executable, '-IB', __file__, 'codex-match', sid, *map(str, tuis)],
-                         env=dict(os.environ, RXR_CODEX_START_NS=str(started)),
-                         cwd=cwd, start_new_session=True, stdin=subprocess.DEVNULL,
+                         env=dict(os.environ, RXR_CODEX_START_NS=str(started), RXR_CODEX_CWD=os.path.realpath(cwd)),
+                         cwd='/', start_new_session=True, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     elif tuis:
         for block, tui, shell in codex_panes(tuis):
@@ -942,37 +945,96 @@ def codex_panes(tuis, panes=None):
                 break  # this codex was started from inside another agent
 
 
-def codex_reported(block, tui, sid):
-    """Compare the PID and ID from an OSC 7577 report. Never log or run its command."""
+def rex_records(block, method, tui):
+    """Only reports owned by this Codex process in this pane."""
     try:
-        out = subprocess.run(REX + ['block', 'call', '-s', block, '-b', block, 'program_resume_records'],
+        out = subprocess.run(REX + ['block', 'call', '-s', block, '-b', block, method],
                              capture_output=True, timeout=1)
         if out.returncode:
-            return False
+            return
         data = json.loads(out.stdout)
     except (OSError, subprocess.SubprocessError, ValueError):
-        return False  # one unavailable pane must not stop the other probes
+        return  # one unavailable pane must not stop the other probes
     if not isinstance(data, dict) or not isinstance(data.get('records'), list):
-        return False
+        return
     for item in data['records']:
-        if not isinstance(item, dict) or item.get('chosen') is not True:
-            continue
-        if item.get('program') != 'codex' or item.get('source'):
-            continue
-        owner = item.get('owner')
-        if not isinstance(owner, dict) or owner.get('pid') != tui or owner.get('name') != 'codex':
+        owner = item.get('owner') if isinstance(item, dict) else None
+        if isinstance(owner, dict) and owner.get('pid') == tui and owner.get('name') == 'codex':
+            yield item
+
+
+def codex_report(block, tui):
+    """Extract only the ID from an OSC 7577 report. Never log or run its command."""
+    for item in rex_records(block, 'program_resume_records', tui):
+        if item.get('chosen') is not True or item.get('program') != 'codex' or item.get('source'):
             continue
         cmd = item.get('command')
         if (isinstance(cmd, list) and len(cmd) >= 3 and isinstance(cmd[0], str)
-                and os.path.basename(cmd[0]) == 'codex' and cmd[1:3] == ['resume', sid]):
-            return True
-    return False
+                and os.path.basename(cmd[0]) == 'codex' and cmd[1] == 'resume'
+                and isinstance(cmd[2], str) and UUID_RE.fullmatch(cmd[2])):
+            return cmd[2]
+    return None
+
+
+def codex_busy(block, tui):
+    return alive(tui) and any(r.get('app') == 'codex' and r.get('state') in ('working', 'blocked')
+                              for r in rex_records(block, 'program_status', tui))
+
+
+def wait_for_codex(blocks, seconds):
+    """Wake on a resume event. Events are only hints: always re-read the actual reports.
+    A timeout also covers a missed event, unsupported server or disconnected stream."""
+    end = time.monotonic() + seconds
+    with contextlib.ExitStack() as stack:
+        streams = {}
+        for block in blocks:
+            with contextlib.suppress(OSError):
+                proc = stack.enter_context(subprocess.Popen(REX + ['events', '-s', block, '--json'],
+                                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
+                stack.callback(proc.kill)
+                streams[proc.stdout] = b''
+        marker = b'program_resume_changed'
+        while streams and time.monotonic() < end:
+            ready, _, _ = select.select(list(streams), [], [], max(0, end - time.monotonic()))
+            for stream in ready:
+                chunk = os.read(stream.fileno(), 65536)
+                if not chunk:
+                    del streams[stream]
+                    continue
+                data = streams[stream] + chunk
+                if marker in data:
+                    return
+                streams[stream] = data[-len(marker):]
+    time.sleep(max(0, end - time.monotonic()))
+
+
+def codex_reports(panes):
+    """Use short retries for startup and older Rex servers. A busy TUI may
+    publish its first ID only after the first turn, however long it takes."""
+    delays = iter((0.2, 0.5, 1, 2, 4, 8, 8, 15, 15, 30, 30))
+    deadline = time.monotonic() + 120
+    final = False
+    while True:
+        reports = {(b, pid, shell): codex_report(b, pid) for b, pid, shell in panes}
+        yield reports
+        if final:
+            return
+        delay = next(delays, None)
+        busy = [b for (b, pid, _), sid in reports.items() if not sid and codex_busy(b, pid)]
+        if busy:
+            wait_for_codex(busy, delay or 60)
+        elif delay and time.monotonic() + delay < deadline:
+            time.sleep(delay)
+        else:
+            # Status can turn idle just before the resume report arrives.
+            final = True
+            time.sleep(1)
 
 
 def codex_match(sid, tuis):
     """Reconcile just the original candidates. Skip missing or conflicting reports."""
     started = int_(os.environ.get('RXR_CODEX_START_NS'), time.time_ns())
-    cwd = os.getcwd()
+    cwd = os.environ['RXR_CODEX_CWD']
     if sys.platform == 'darwin':
         # The shared app-server may have started outside Rex, with a shorter PATH.
         os.environ['PATH'] += ':/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS'
@@ -985,17 +1047,10 @@ def codex_match(sid, tuis):
                 panes.append((block, tui, shell))
     if not panes:
         return
-    deadline = time.monotonic() + 10
-    for delay in (0, 0.2, 0.5, 1, 2, 4):
-        time.sleep(delay)
-        hits = []
-        for block, tui, shell in panes:
-            if time.monotonic() >= deadline:
-                return
-            if codex_reported(block, tui, sid):
-                hits.append((block, tui, shell))
+    for reports in codex_reports(panes):
+        hits = [pane for pane, reported in reports.items() if reported == sid]
         # A report or its TUI can change while querying other panes. Validate hits together.
-        pids = [tui for block, tui, _ in hits if alive(tui) and codex_reported(block, tui, sid)]
+        pids = [tui for block, tui, _ in hits if alive(tui) and codex_report(block, tui) == sid]
         current = codex_candidates(cwd, pids)
         if not current:
             continue
