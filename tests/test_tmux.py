@@ -104,13 +104,15 @@ class Tmux(unittest.TestCase):
     def screen(self, name):
         return self.tmux('capture-pane', '-p', '-J', '-t', 't:' + name)
 
-    def prompt_line(self, name):
-        lines = [ln for ln in self.screen(name).splitlines() if ln.startswith(PROMPT.strip())]
+    @staticmethod
+    def prompt_line(screen):
+        """Inspect the same capture that wait() returns to the caller."""
+        lines = [ln for ln in screen.splitlines() if ln.startswith(PROMPT.strip())]
         return lines[-1][len(PROMPT):] if lines else None
 
     def wait(self, name, pred, timeout=20):
-        end = time.time() + timeout
-        while time.time() < end:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
             s = self.screen(name)
             if pred(s):
                 return s
@@ -170,29 +172,29 @@ class Tmux(unittest.TestCase):
         self.close('a')
         self.wait_dead(claude)
         self.open('a', BLOCK_A)
-        s = self.wait('a', lambda s: RESUME_LINE in (self.prompt_line('a') or ''))
+        s = self.wait('a', lambda s: RESUME_LINE in (self.prompt_line(s) or ''))
         self.assertIn('Before Rex restarted, this pane was running', s)
         self.assertIn('Claude Code  session a1000000  interrupted by restart  (last seen ', s)
         self.assertRegex(s, r'\(last seen \d\d-\d\d \d\d:\d\d:\d\d\)')
         self.key('a', 'C-c')
-        self.wait('a', lambda s: self.prompt_line('a') == '')
+        self.wait('a', lambda s: self.prompt_line(s) == '')
         self.assertEqual(len(self.history('a', 1)), 1)
 
         # 4. second restart: prefilled again, history not written twice
         self.close('a')
         self.open('a', BLOCK_A)
-        self.wait('a', lambda s: RESUME_LINE in (self.prompt_line('a') or ''))
+        self.wait('a', lambda s: RESUME_LINE in (self.prompt_line(s) or ''))
         self.key('a', 'C-c')
-        self.wait('a', lambda s: self.prompt_line('a') == '')
+        self.wait('a', lambda s: self.prompt_line(s) == '')
         self.assertEqual(self.history('a', 2), [])
 
         # 5. `rxr` lists and prefills; Enter resumes (the fake claude can't, and exits 1)
         self.type('a', 'rxr')
-        s = self.wait('a', lambda s: RESUME_LINE in (self.prompt_line('a') or ''))
+        s = self.wait('a', lambda s: RESUME_LINE in (self.prompt_line(s) or ''))
         self.assertIn('← prefilled', s)
         self.assertRegex(s, r'1  \d\d-\d\d \d\d:\d\d:\d\d  Claude Code  interrupted')
         self.key('a', 'Enter')
-        self.wait('a', lambda s: 'rxr: resuming Claude Code %s' % SID_A in s and self.prompt_line('a') == '')
+        self.wait('a', lambda s: 'rxr: resuming Claude Code %s' % SID_A in s and self.prompt_line(s) == '')
         rows = sb.read_rows(BLOCK_A)
         mine = [r for r in rows if r[5] == 'claude']
         self.assertEqual(len(mine), 1, rows)
@@ -200,9 +202,10 @@ class Tmux(unittest.TestCase):
         self.assertEqual(mine[0][13], '2', 'the resumed run counts into the same row')
         self.key('a', 'C-l')
         self.type('a', 'rxr')
-        s = self.wait('a', lambda s: '×2' in s)
+        s = self.wait('a', lambda s: '×2' in s and self.prompt_line(s) == RESUME_LINE)
         self.assertIn('session a1000000 ×2', s)
         self.key('a', 'C-c')
+        self.wait('a', lambda s: self.prompt_line(s) == '')
 
         # 6. last entry a plain command: list commands, no prefill
         for cmd in ('true', 'true', 'false'):
@@ -218,7 +221,7 @@ class Tmux(unittest.TestCase):
         self.assertEqual([re.split(r'  +', ln)[-1] for ln in body[:2]], ['true ×2', 'false'])
         self.assertIn('interrupted by restart', body[2])
         time.sleep(0.5)
-        self.assertEqual(self.prompt_line('a'), '', 'nothing prefilled after a plain command')
+        self.assertEqual(self.prompt_line(self.screen('a')), '', 'nothing prefilled after a plain command')
         self.assertEqual(self.history('a', 3), [])
 
         # 7. normal exit: the end hook marks the session exited
@@ -228,8 +231,7 @@ class Tmux(unittest.TestCase):
         self.wait('a', lambda s: '\nFAKE-CLAUDE-DONE' in s)
         self.close('a')
         self.open('a', BLOCK_A)
-        s = self.wait('a', lambda s: 'exited normally' in s)
-        self.assertEqual(self.prompt_line('a'), '')
+        self.wait('a', lambda s: 'exited normally' in s and self.prompt_line(s) == '')
         self.assertEqual(len(self.history('a', 4)), 1, 'a new run of the session: its resume line goes to history again')
 
 
