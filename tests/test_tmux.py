@@ -94,8 +94,12 @@ class Tmux(unittest.TestCase):
         self.wait(name, lambda s: PROMPT.strip() in s)
 
     def close(self, name):
-        """What a Rex Server restart does to a pane: its processes get SIGHUP."""
+        """Reopen a restored pane only after its previous shell has exited."""
+        shell = int(self.tmux('display', '-p', '-t', 't:' + name, '#{pane_pid}'))
         self.tmux('kill-window', '-t', 't:' + name)
+        # kill-window returns before zsh necessarily processes SIGHUP. A live
+        # previous shell tells the next prompt it is a nested shell.
+        self.wait_dead(shell)
 
     def screen(self, name):
         return self.tmux('capture-pane', '-p', '-J', '-t', 't:' + name)
@@ -131,14 +135,13 @@ class Tmux(unittest.TestCase):
             return [ln for ln in f.read().splitlines() if ln == RESUME_LINE]
 
     def wait_dead(self, pid, timeout=10):
-        end = time.time() + timeout
-        while time.time() < end:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
             try:
                 os.kill(pid, 0)
             except ProcessLookupError:
                 return
             time.sleep(0.1)
-        os.kill(pid, 9)
         self.fail('pid %d survived the pane' % pid)
 
     # ------------------------------------------------------------ the story
