@@ -11,7 +11,7 @@ test: check
 
 check:
 	$(PYTHON) -B -c 'import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' \
-		src/rxr-core install.py tests/*.py
+		src/rxr-core src/*.py install.py tests/*.py
 	zsh -n src/rxr.zsh
 
 install:

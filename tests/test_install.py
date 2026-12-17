@@ -12,6 +12,8 @@ import unittest
 from helpers import CORE, INSTALL, REPO, Sandbox, write_json
 
 CANARY = 'canary-value-7f3e'  # stands in for anything secret inside a config file
+MODULES = ('rxr_agents.py', 'rxr_owners.py', 'rxr_pending.py')
+RUNTIME = ('rxr-core', 'rxr-opencode.ts', 'rxr.zsh', *MODULES)
 
 CLAUDE = {'env': {'SOME_TOKEN': CANARY}, 'hooks': {
     'SessionStart': [{'matcher': 'startup', 'hooks': [{'type': 'command', 'command': 'echo other ' + CANARY}]}],
@@ -70,6 +72,66 @@ class Install(unittest.TestCase):
         self.assertEqual(self.snapshot(), self.original)
         self.assertFalse(os.path.exists(self.sb.data))
         self.assertFalse(os.path.exists(self.sb.state))
+
+    def test_isolated_core_has_its_modules_after_install_and_build(self):
+        dest = os.path.join(self.sb.root, 'build')
+        out = self.install()
+        self.install('build', dest, dest)
+        for name in MODULES:
+            self.assertLess(out.index(name), out.index('rxr-core'))
+            with open(os.path.join(self.sb.home, name), 'w') as f:
+                f.write('raise RuntimeError("loaded from the project")\n')
+        for code in (self.sb.data, dest):
+            files = tree(code)
+            for name in MODULES:
+                with open(os.path.join(REPO, 'src', name), 'rb') as f:
+                    self.assertEqual(files[name], (f.read(), 0o644), name)
+            rc, out, err = self.sb.run([os.path.join(code, 'rxr-core'), 'version'],
+                                       env={'PYTHONPATH': self.sb.home})
+            self.assertEqual(rc, 0, err)
+            self.assertTrue(out.startswith('rxr '), out)
+
+    def test_failed_module_copy_stops_before_core_and_config(self):
+        dest = os.path.join(self.sb.root, 'build')
+        for code, args in ((dest, ('build', dest, dest)), (self.sb.data, ())):
+            with self.subTest(code=code):
+                blocked = os.path.join(code, 'rxr_pending.py')
+                os.makedirs(blocked)
+                rc, out, err = self.sb.install(*args)
+                self.assertEqual(rc, 1, (out, err))
+                self.assertIn('rxr_pending.py', err)
+                self.assertFalse(os.path.lexists(os.path.join(code, 'rxr-core')))
+                self.assertEqual(self.snapshot(), self.original)
+                os.rmdir(blocked)
+                self.install(*args)
+                self.assertTrue(os.path.isfile(os.path.join(code, 'rxr-core')))
+
+    def test_partial_upgrade_keeps_previous_core(self):
+        os.makedirs(os.path.join(self.sb.data, 'rxr-opencode.ts'))
+        core = os.path.join(self.sb.data, 'rxr-core')
+        with open(core, 'wb') as f:
+            f.write(b'previous core\n')
+        rc, out, err = self.sb.install()
+        self.assertEqual(rc, 1, (out, err))
+        self.assertIn('rxr-opencode.ts', err)
+        with open(core, 'rb') as f:
+            self.assertEqual(f.read(), b'previous core\n')
+        self.assertEqual(self.snapshot(), self.original)
+
+    def test_failed_upgrade_restores_the_previous_modules_and_entry_point(self):
+        self.install()
+        module = os.path.join(self.sb.data, 'rxr_agents.py')
+        with open(module, 'ab') as stream:
+            stream.write(b'\n# installed version\n')
+        blocked = os.path.join(self.sb.data, 'rxr-opencode.ts')
+        os.unlink(blocked)
+        os.mkdir(blocked)
+        previous = tree(self.sb.data)
+        rc, _, err = self.sb.install()
+        self.assertEqual(rc, 1, err)
+        self.assertEqual(tree(self.sb.data), previous)
+        core = os.path.join(self.sb.data, 'rxr-core')
+        self.assertEqual(self.sb.run([core, 'version'])[0], 0)
 
     def test_install_is_idempotent_and_uninstall_exact(self):
         out = self.install()
@@ -563,7 +625,7 @@ class Install(unittest.TestCase):
         self.assertEqual([ln.split()[0] for ln in out.splitlines() if 'updated' in ln], ['~/.local/share/rxr/rxr-core'])
         self.assertEqual(self.snapshot(), installed, 'hook commands and ~/.zshrc do not change')
         rc, out, err = self.sb.run([os.path.join(self.sb.data, 'rxr-core'), 'version'])
-        self.assertEqual((rc, out), (0, 'rxr 0.1.3\n'), err)
+        self.assertEqual((rc, out), (0, 'rxr 0.2.0\n'), err)
 
     def test_python_default_is_the_running_interpreter(self):
         rc, out, err = self.sb.run([sys.executable, '-IB', os.path.join(REPO, 'install.py')], block=None)
@@ -581,7 +643,7 @@ class Install(unittest.TestCase):
                                     '--python', sys.executable], block=None)
         self.assertEqual(rc, 0, err)
         rc, out, err = self.sb.run([os.path.join(self.sb.data, 'rxr-core'), 'version'])
-        self.assertEqual((rc, out), (0, 'rxr 0.1.3\n'), err)
+        self.assertEqual((rc, out), (0, 'rxr 0.2.0\n'), err)
         rc, out, err = self.sb.run([os.path.join(self.sb.data, 'rxr-core'), 'hook', 'agy', 'start'], stdin='{}')
         self.assertEqual((rc, out), (0, '{}\n'), err)
 
@@ -674,7 +736,7 @@ class NewAgents(unittest.TestCase):
         out = self.install('--dry-run')
         self.assertFalse(os.path.exists(self.copilot) or os.path.exists(self.pi) or os.path.exists(self.oc_v2))
         self.assertEqual(self.read(self.tui).encode(), self.tui_bytes)
-        self.assertEqual(out.count('would add'), 8, out)  # 3 files, zshrc, copilot, pi, opencode v2 plugin, tui.json
+        self.assertEqual(out.count('would add'), len(RUNTIME) + 5, out)  # plus zshrc, copilot, pi, v2 plugin, tui.json
 
         self.install()
         hooks = json.loads(self.read(self.copilot))
@@ -1009,7 +1071,7 @@ class MakeInstallUnchanged(unittest.TestCase):
             self.assertEqual(got, want)
             with open(os.path.join(code, 'rxr-opencode.ts'), encoding='utf-8') as f:
                 self.assertEqual(f.read(), entries(sb)['opencode2'], 'opencode 1.x loads the same plugin')
-            self.assertEqual(sorted(os.listdir(code)), ['rxr-core', 'rxr-opencode.ts', 'rxr.zsh'])
+            self.assertCountEqual(os.listdir(code), RUNTIME)
         finally:
             sb.cleanup()
 
@@ -1122,7 +1184,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(tree(self.sb.home, skip=('.local',)), self.original,
                          'everything but the backups and records in ~/.local/state is as before')
         self.assertFalse(os.path.exists(os.path.join(self.sb.state, 'install-manifest.json')))
-        self.assertEqual(sorted(os.listdir(self.opt)), ['install.py', 'rxr-core', 'rxr-opencode.ts', 'rxr.zsh', 'src'])
+        self.assertCountEqual(os.listdir(self.opt), ('install.py', 'src', *RUNTIME))
         out = self.setup_('--remove')
         self.assertNotIn('removed', out)
         self.assertEqual(tree(self.sb.home, skip=('.local',)), self.original)
@@ -1174,6 +1236,14 @@ class Setup(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn('is missing', err)
         self.assertIn('make install', err)
+        self.assertEqual(tree(self.sb.home), self.original)
+
+    def test_setup_rejects_a_missing_built_module(self):
+        os.remove(os.path.join(self.opt, 'rxr_owners.py'))
+        script = os.path.join(self.opt, 'install.py')
+        rc, out, err = self.sb.run([sys.executable, '-IB', script, 'setup'], block=None)
+        self.assertEqual(rc, 1, (out, err))
+        self.assertIn('rxr_owners.py', err)
         self.assertEqual(tree(self.sb.home), self.original)
 
     def test_bad_arguments(self):

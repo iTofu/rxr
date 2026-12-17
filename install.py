@@ -9,8 +9,8 @@
   install.py uninstall [--dry-run]   remove exactly those again (records, backups and the
                                      settings in $XDG_CONFIG_HOME/rxr are kept)
   install.py build DEST CODE [--python PATH]
-                                     for a package (Homebrew): write rxr-core, rxr.zsh and
-                                     rxr-opencode.ts into DEST as they will run from CODE, the
+                                     for a package (Homebrew): write rxr-core, its Python modules,
+                                     rxr.zsh and rxr-opencode.ts into DEST to run from CODE, the
                                      same directory under a name that stays across versions
   install.py setup [--remove] [--dry-run]
                                      `rxr setup` of such a package: the code is next to this
@@ -42,7 +42,15 @@ import time
 HOME = os.path.expanduser('~')
 HERE = os.path.dirname(os.path.abspath(__file__))  # symlinks not followed: Homebrew's opt/rxr/...
 SRC = os.path.join(HERE, 'src')
-FILES = (('rxr-core', 0o755), ('rxr.zsh', 0o644), ('rxr-opencode.ts', 0o644))
+# Both install and build publish rxr-core last, after all its adjacent files are in place.
+FILES = (
+    ('rxr_agents.py', 0o644),
+    ('rxr_owners.py', 0o644),
+    ('rxr_pending.py', 0o644),
+    ('rxr.zsh', 0o644),
+    ('rxr-opencode.ts', 0o644),
+    ('rxr-core', 0o755),
+)
 CORE_PATH = b'"@RXR_CORE@"'  # in src/*.ts: becomes the installed rxr-core's path
 MARK = '  # rxr'
 GROUP = 'rxr'  # name of our group in agy's hooks.json
@@ -327,14 +335,31 @@ def read_text(path):
 
 # ---------------------------------------------------------------- code
 
-def install_code(ctx):
-    for name, mode in FILES:
+def sources_present():
+    for name, _ in FILES:
         if not os.path.isfile(os.path.join(SRC, name)):
             print(t('missing_src', 'src/' + name), file=sys.stderr)
             return False
-    for name, mode in FILES:
-        ctx.guard(os.path.join(DATA, name), copy_file, name, mode)
     return True
+
+
+def install_code(ctx):
+    previous = {}
+    for name, mode in FILES:
+        ctx.guard(os.path.join(DATA, name), copy_file, name, mode, previous)
+        if ctx.failed:
+            for dst, original in reversed(previous.items()):
+                ctx.guard(dst, restore_file, dst, original)
+            return False
+    return True
+
+
+def restore_file(ctx, dst, original):
+    """Roll back the files already replaced if a later dependency failed."""
+    if original is None:
+        os.unlink(dst)
+    else:
+        atomic(dst, *original)
 
 
 def rendered(name, python):
@@ -357,24 +382,29 @@ def rendered(name, python):
     return b' '.join([b'#!' + os.fsencode(python)] + words[at[0] + 1:]) + nl + rest
 
 
-def copy_file(ctx, name, mode):
+def copy_file(ctx, name, mode, previous):
     dst = os.path.join(DATA, name)
     new = rendered(name, ctx.python)
+    original = None
     try:
         with open(dst, 'rb') as f:
-            same = f.read() == new and (os.stat(dst).st_mode & 0o777) == mode
+            original = f.read(), os.fstat(f.fileno()).st_mode & 0o777
+        same = original == (new, mode)
         verb = 'present' if same else ('would_update' if ctx.dry else 'updated')
     except FileNotFoundError:
         same, verb = False, 'would_add' if ctx.dry else 'added'
     if not same and not ctx.dry:
         ctx.mkdirs(DATA, 0o755)
         atomic(dst, new, mode)
+        previous[dst] = original
     say(dst, t(verb), '#!' + ctx.python if name == 'rxr-core' else '')
 
 
 def uninstall_code(ctx):
-    for name, _ in FILES:
+    for name, _ in reversed(FILES):
         ctx.guard(os.path.join(DATA, name), remove_file, os.path.join(DATA, name))
+        if ctx.failed:
+            return
     if not ctx.dry and os.path.isdir(DATA) and not os.listdir(DATA):
         ctx.guard(DATA, lambda _, d: os.rmdir(d), DATA)
 
@@ -942,7 +972,7 @@ def main(argv):
         return 1
     if cmd in ('install', 'build'):
         python = interpreter(python)
-        if not python:
+        if not python or not sources_present():
             return 1
     if cmd == 'build':
         return build(words[0], words[1], python)

@@ -3,7 +3,7 @@
 #
 # Sourced from ~/.zshrc (the line install.py adds), only for interactive shells
 # in a Rex pane.  preexec / precmd use zsh builtins only (zsh/datetime, sysopen and
-# zsystem flock of zsh/system, and the zf_mv / zf_chmod / zf_mkdir builtins of zsh/files,
+# zsystem flock of zsh/system, and the zf_mv / zf_chmod / zf_mkdir / zf_rm builtins of zsh/files,
 # nothing else of that module).  The record format is documented in ./rxr-core.
 
 # Inside tmux / screen, REX_BLOCK is only inherited (the server started from a Rex pane):
@@ -48,6 +48,35 @@ _rxr_mkdir() {
   local -a wide=( $_rxr_dir(N^f-077) )             # readable by group / others: make it private
   (( $#wide )) && zf_chmod 700 $_rxr_dir 2>/dev/null
 }
+
+# History can lose this shell's last row. Publish its block once, independently of history.
+() {
+  emulate -L zsh
+  (( ! ZSH_SUBSHELL && ${+builtins[zsystem]} )) || return
+  zmodload -F zsh/files b:zf_rm || return
+  local marker=$_rxr_dir/.shell-$$ fd written= owner= old=
+  local tmp=$marker.$EPOCHREALTIME.tmp
+  sysopen -w -o creat,excl,cloexec -m 600 -u fd $tmp || return
+  {
+    print -r -u $fd -- "$REX_BLOCK" && written=1
+    exec {fd}>&-                    # closing any fd for the inode would drop a POSIX lock
+    [[ -n $written ]] && zf_chmod 600 $tmp || return
+    zsystem flock -t 0 -f owner $tmp || return
+
+    # Only this PID can publish here. Exclude clean_owners from its final check
+    # through unlink, even when it already has the old inode open.
+    [[ ! -L $marker && ( -f $marker || ! -e $marker ) ]] || return
+    if [[ -e $marker ]]; then
+      zsystem flock -r -t 0.1 -f old $marker || [[ ! -e $marker ]] || return
+    fi
+    zf_mv -f $tmp $marker || return
+    tmp= owner=                     # leave the lock open until exit or exec (no -e)
+  } always {
+    [[ -z $old ]] || zsystem flock -u $old
+    [[ -z $owner ]] || zsystem flock -u $owner
+    [[ -z $tmp ]] || zf_rm -f $tmp
+  }
+} 2>/dev/null || :
 
 # Agents worth listing by name until (or without) their own report of a session id. Not
 # `pi`: other programs have that name too, so a pane's `pi` is Pi only once Pi reports it.

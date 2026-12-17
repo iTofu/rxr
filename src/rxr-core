@@ -27,7 +27,8 @@ Columns (FIELDS):
   sid    session id, "-" when none
   spid   pid of the shell that ran it      apid  pid of the agent, "-" when none
   cwd    launch directory                  lcwd  Claude's last directory
-  flags  "h" = the resume line was added to history
+  flags  "h" = the resume line was added to history. A delayed Codex binding also
+         carries "c<start ns>:<execution digest>" so overlapping starts commit in order.
   cmd    the command line as typed (control characters turned into spaces); one that
          looks like it holds a secret is stored by rxr.zsh as "<program> [hidden]"
   n      times this pane ran it (see merge()); missing = 1
@@ -53,7 +54,18 @@ import time
 import unicodedata
 import zlib
 
-VERSION = '0.1.3'
+# -I excludes the script directory. Import only from the installed bundle,
+# even when a hook runs inside an unrelated project.
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    import rxr_pending as pending
+    from rxr_owners import clean_owners, shell_owner
+    from rxr_agents import (Activity, Agent, Candidate, Execution, Pane, Pending, Session,
+                            claude_cwd, claude_transcripts, codex_files, opencode_has, pi_files, read_fields)
+finally:
+    sys.path.pop(0)
+
+VERSION = '0.2.0'
 HOME = os.path.expanduser('~')
 
 
@@ -74,21 +86,12 @@ KEEP_CLOSED = 90 * 86400
 # n = how many times this pane ran it (merged rows, see merge()); it is the last column,
 # so lines written without it stay valid with n = 1
 FIELDS = 'key t0 t1 state code kind sid spid apid cwd lcwd flags cmd n'.split()
-NAMES = {'claude': 'Claude Code', 'codex': 'Codex', 'agy': 'agy', 'copilot': 'Copilot CLI', 'pi': 'Pi',
-         'opencode': 'opencode'}
-SHORT = {'claude': 'Claude', 'agy': 'agy', 'codex': 'Codex', 'copilot': 'Copilot', 'pi': 'Pi', 'opencode': 'opencode'}
-# each agent's own resume command; {} is the session id
-NATIVE = {'claude': ['claude', '--resume', '{}'], 'codex': ['codex', 'resume', '{}'], 'agy': ['agy', '--resume', '{}'],
-          'copilot': ['copilot', '--resume={}'], 'pi': ['pi', '--session', '{}'], 'opencode': ['opencode', '-s', '{}']}
 SID_RE = re.compile(r'^[0-9A-Za-z][0-9A-Za-z_-]{7,80}$')
 # a session id as the agents write them: a UUID, or opencode's "ses_" + 26 characters; never
 # a piece of a longer run of letters and digits (rxr.zsh has a copy)
 UUID_RE = re.compile(r'(?<![0-9A-Za-z_])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-'
                      r'[0-9A-Fa-f]{12}(?![0-9A-Za-z])')
 ID_RE = re.compile(UUID_RE.pattern + r'|(?<![0-9A-Za-z_])ses_[0-9A-Za-z]{26}(?![0-9A-Za-z])')
-# resume-by-id flags per --help (agy's -c is --continue, not a resume flag)
-RESUME_FLAGS = {'agy': ('-r', '--resume', '--conversation'), 'claude': ('-r', '--resume'),
-                'copilot': ('-r', '--resume'), 'pi': ('--session',), 'opencode': ('-s', '--session')}
 # a node process runs one of these agents when its script has this name or sits in this
 # package: whole path components, so @github/copilot-language-server or @opencode-ai/sdk are not
 NODE_AGENTS = (('claude', 'claude-code'), ('pi', 'pi-coding-agent'), ('opencode', 'opencode-ai'),
@@ -228,6 +231,8 @@ MSG = {
     'ui.none': ('No agent session in this pane can be resumed.', '这个窗格没有能接回的 agent 会话。'),
     'ui.no_id': ('Entry %d has no session ID; it cannot be resumed.', '第 %d 条没有会话 ID，接不回。'),
     'ui.missing': ('Entry %d was not found in the opencode database.', '在 opencode 数据库中找不到第 %d 条会话。'),
+    'all.pending': ('Codex sessions awaiting pane identification · use the full ID with rxr resume',
+                    '待确认窗格的 Codex 会话 · 使用 rxr resume 和完整 ID 接回'),
     'all.empty': ('rxr: nothing recorded yet.', 'rxr：还没有任何记录。'),
     'all.here': (' (this pane)', '（就是这里）'),
     'all.no_rex': ('(cannot reach the Rex Server, so pane names are not shown)',
@@ -241,6 +246,8 @@ MSG = {
     'pane': ('pane %s', '窗格 %s'),
     'where.app': ('%s (pid %d)', '%s（pid %d）'),
     'where.unknown': ('not in rxr records (pid %d, tty %s)', '不在 rxr 的记录里（pid %d，终端 %s）'),
+    'resume.pending': ('Could not check the original Codex clients. Retry rxr resume.',
+                       '暂时无法核对原来的 Codex 进程，请重试 rxr resume。'),
     'resume.usage': ('usage: rxr resume <session ID>', '用法：rxr resume <会话 ID>'),
     'resume.ambiguous': ('rxr: %s matches more than one session; give the full ID.',
                          'rxr：%s 对应不止一个会话，请写完整 ID。'),
@@ -397,7 +404,7 @@ def locked(path, wait=None, byte=None):
             os.close(fd)  # releases the lock
 
 
-def load(path):
+def raw_rows(path):
     try:
         with open(path, encoding='utf-8', errors='replace', newline='') as f:
             lines = f.read().split('\n')  # only \n ends a line here: not \r, U+2028, ...
@@ -413,7 +420,11 @@ def load(path):
                 # agent reports it only later. Whatever the shell named the row (cmd, copilot, ...)
                 e['kind'], e['sid'] = native_resume(e['cmd']) or (e['kind'], '-')
             out.append(e)
-    return merge(out)
+    return out
+
+
+def load(path):
+    return merge(raw_rows(path))
 
 
 def ident(e):
@@ -466,7 +477,7 @@ def native_resume(cmd):
     for part in reversed(re.split(r'&&|\|\||;', cmd.split(' #', 1)[0])):
         w = [x.strip('\'"') for x in words_of(part)]
         kind = os.path.basename(w[0]) if w else ''
-        if kind not in NATIVE:
+        if kind not in AGENTS:
             continue
         args, sid = w[1:], None
         if kind == 'codex':
@@ -475,7 +486,7 @@ def native_resume(cmd):
         elif not {'--fork-session', '--fork'} & set(args):  # claude, opencode: a fork gets a new id
             for i, x in enumerate(args):
                 flag, eq, val = x.partition('=')
-                if flag in RESUME_FLAGS[kind]:
+                if flag in AGENTS[kind].flags:
                     sid = val if eq else (args[i + 1] if i + 1 < len(args) else None)
                     break
         return (kind, sid) if sid and ID_RE.fullmatch(sid) else None
@@ -509,11 +520,11 @@ def shell_owned(e):
     return e['key'][:1].isdigit()  # written by rxr.zsh preexec: "<shell pid>.<usec>"
 
 
-def all_panes():
+def all_panes(*, unmerged=False):
     for path in glob.glob(os.path.join(glob.escape(STATE), '*')):
         name = os.path.basename(path)
         if PANE_RE.fullmatch(name) and os.path.isfile(path):
-            yield 'block:' + name, load(path)
+            yield 'block:' + name, raw_rows(path) if unmerged else load(path)
 
 
 # ---------------------------------------------------------------- processes
@@ -574,7 +585,7 @@ def node_script(words):
 
 
 def agent_of(comm):
-    if comm in NAMES:
+    if comm in AGENTS:
         return comm
     if CLAUDE_VER.match(comm):
         return 'claude'
@@ -754,15 +765,6 @@ def lsof_pids(program, paths):
     return sorted(pids)
 
 
-def read_fields(path, keys):
-    try:
-        with open(path) as f:
-            d = json.load(f)
-    except (OSError, ValueError):
-        return {}
-    return {k: d.get(k) for k in keys} if isinstance(d, dict) else {}
-
-
 # ---------------------------------------------------------------- hook
 
 def hook(agent, event):
@@ -794,7 +796,7 @@ def note(what):
 
 
 def _hook(agent, event):
-    if agent not in NAMES:
+    if agent not in AGENTS:
         return
     data = json.loads(sys.stdin.read(1 << 20) or '{}')
     if not isinstance(data, dict) or data.get('agent_id'):
@@ -807,52 +809,65 @@ def _hook(agent, event):
         cwd = data.get('cwd')
     if not isinstance(sid, str) or not SID_RE.match(sid):
         return
-    if agent == 'codex':
-        return codex_hook(event, sid, cwd, data)
     if agent == 'agy' and not os.path.exists(os.path.join(AGY, 'presence', sid + '.lock')):
         return  # sub-agent conversations never get a presence lock
-    block = os.environ.get('REX_BLOCK', '')
-    if not in_pane(block) or os.environ.get('TMUX') or os.environ.get('STY'):
-        return  # not in a Rex pane, or inside tmux / screen that inherited its REX_BLOCK
+    session = Session(agent, sid)
     lcwd = (cwd or '-') if agent == 'claude' else '-'
     if event == 'end':
         if agent == 'claude' and data.get('reason') in ('clear', 'resume'):
-            return  # same process carries on with another id
-        # by id alone, as the agent may be gone by now (an extension's report outlives Pi /
-        # opencode). The row is one a start report wrote after the checks below, or a typed
-        # resume (`pi --session <id>`, see load()) that never went through them; such a row
-        # is the shell's, so only its t1 (and Claude's lcwd) changes here.
-        return record_end(pane_file(block), agent, sid, data, lcwd)
+            return
+        block = last_codex_block(sid) if agent == 'codex' else local_block()
+        if block:
+            record_end(pane_file(block), agent, sid, data, lcwd)
+        return
+    result = AGENTS[agent].resolve(session, cwd)
+    if isinstance(result, Pending):
+        return defer_codex(result)
+    if result:
+        return record_start(pane_file(result.pane.block), agent, sid, result.pid,
+                            result.pane.shell, result.cwd, lcwd)
 
+
+def local_block():
+    block = os.environ.get('REX_BLOCK', '')
+    if in_pane(block) and not os.environ.get('TMUX') and not os.environ.get('STY'):
+        return block
+
+
+def resolve_local(session, cwd):
+    block = local_block()
+    if not block:
+        return
+    agent = session.kind
     chain = ancestors(os.getppid())
     idx = next((i for i, (_, c, _) in enumerate(chain) if agent_of(c) == agent), None)
     if idx is None:
         return
     top = idx  # a launcher and its child of the same name are one agent: the launcher
-    while agent in LAUNCHED and top + 1 < len(chain) and agent_of(chain[top + 1][1]) == agent:
+    while AGENTS[agent].launcher and top + 1 < len(chain) and agent_of(chain[top + 1][1]) == agent:
         top += 1
     if any(agent_of(c) for _, c, _ in chain[top + 1:]):
         return  # nested inside another agent
     apid = chain[top][0]  # the process the shell started
     spid = chain[top + 1][0] if top + 1 < len(chain) else '-'
-    if agent == 'claude':
-        sj = read_fields(os.path.join(CLAUDE, 'sessions/%d.json' % apid),
-                         ('sessionId', 'kind', 'entrypoint', 'cwd'))
-        if sj.get('kind') != 'interactive' or sj.get('entrypoint') != 'cli' or sj.get('sessionId') != sid:
-            return  # claude -p / sdk / background
-        cwd = sj.get('cwd') or cwd  # launch dir; the hook's cwd is where the session is now
-    elif agent == 'copilot' and not all(copilot_tui(p) for p, _, _ in chain[idx:top + 1]):
-        # copilot -p / --acp / a subcommand, or not on a terminal. Every layer: the session
-        # is the nearest one's, and a TUI's own `copilot -p` child must not count as the TUI
+    if agent == 'copilot' and not all(copilot_tui(p) for p, _, _ in chain[idx:top + 1]):
+        # Check every layer. A TUI's own noninteractive child is a separate run.
         return
-    record_start(pane_file(block), agent, sid, apid, spid, cwd, lcwd)
+    return Execution(Pane(block, spid), apid, cwd)
 
 
-# agents that run as a launcher and a child of the same name (Copilot CLI's supervisor,
-# opencode's npm wrapper). Not claude or pi: there a same-name parent is another session
-# (nested); not codex, whose same-name processes have other roles (codex_role).
-LAUNCHED = ('copilot', 'opencode')
-# Copilot CLI 1.0.117 --help: what never opens its terminal UI
+def resolve_claude(session, cwd):
+    execution = resolve_local(session, cwd)
+    if not execution:
+        return
+    path = os.path.join(CLAUDE, 'sessions/%d.json' % execution.pid)
+    info = read_fields(path, ('sessionId', 'kind', 'entrypoint', 'cwd'))
+    if info.get('kind') != 'interactive' or info.get('entrypoint') != 'cli' or info.get('sessionId') != session.sid:
+        return
+    # Claude's hook passes the current directory. Its session file knows the launch directory.
+    return execution._replace(cwd=info.get('cwd') or cwd)
+
+
 COPILOT_BATCH = frozenset(('-p', '--prompt', '--acp'))
 COPILOT_SUBCOMMANDS = frozenset((
     'app', 'login', 'help', 'init', 'config', 'update', 'version', 'workflow', 'sessions', 'memories',
@@ -881,29 +896,38 @@ def copilot_tui(pid):
     return True
 
 
-def codex_hook(event, sid, cwd, data):
-    """Codex runs its sessions, and their hooks, in a shared app-server that outlives the
-    TUI that started it. Find the shell above the TUI, ignoring the daemon's REX_BLOCK."""
-    if event == 'end':
-        hits = [(int_(e['t0']), b) for b, es in all_panes() for e in es
-                if e['kind'] == 'codex' and e['sid'] == sid]
-        if hits:  # the id is exact; no need to know where the TUI was
-            record_end(pane_file(max(hits)[1]), 'codex', sid, data, '-')
-        return
+def last_codex_block(sid):
+    hits = [(int_(e['t0']), b) for b, es in all_panes() for e in es
+            if e['kind'] == 'codex' and e['sid'] == sid]
+    return max(hits)[1] if hits else None
+
+
+def resolve_codex(session, cwd):
+    """A shared app-server's environment can refer to a different pane."""
     started = time.time_ns()
     tuis = codex_candidates(cwd)
-    if len(tuis) > 1:
-        # The first turn can materialize the rollout only after SessionStart returns.
-        # Let the TUI publish its resume record without blocking that turn.
-        # A detached worker may not have permission to read the project directory
-        # (even getcwd() can fail on macOS). It only needs the path for matching.
-        subprocess.Popen([sys.executable, '-IB', __file__, 'codex-match', sid, *map(str, tuis)],
-                         env=dict(os.environ, RXR_CODEX_START_NS=str(started), RXR_CODEX_CWD=os.path.realpath(cwd)),
-                         cwd='/', start_new_session=True, stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    elif tuis:
-        for block, tui, shell in codex_panes(tuis):
-            record_start(pane_file(block), 'codex', sid, tui, shell, cwd, '-')
+    if not tuis:
+        return
+    if not UUID_RE.fullmatch(session.sid) or not cwd:
+        # An embedded client can supply a nonstandard ID or omit the directory.
+        return next(codex_panes(tuis, cwd), None) if len(tuis) == 1 else None
+    cwd = os.path.realpath(cwd)
+    identities = process_identities(tuis)
+    candidates = []
+    for execution in codex_panes(tuis, cwd):
+        path = pane_file(execution.pane.block)
+        rows = load(path)
+        try:
+            if os.stat(path).st_mtime_ns > started:
+                continue  # a different command already changed this pane
+        except FileNotFoundError:
+            if not execution.pane.generation:
+                continue
+        identity = identities.get(execution.pid)
+        if identity:
+            candidates.append(Candidate(execution, identity, pending.snapshot(rows, execution.pane.shell)))
+    if candidates:
+        return Pending(session, started, tuple(candidates), direct=len(tuis) == 1)
 
 
 def codex_candidates(cwd, pids=None):
@@ -926,23 +950,72 @@ def codex_candidates(cwd, pids=None):
     return [p for p, w in tuis.items() if codex_dir(w, here.get(p)) == cwd]
 
 
-def codex_panes(tuis, panes=None):
-    """(block, TUI pid, shell pid) for each TUI under a recorded Rex shell."""
-    owner = {}  # shell pid -> (newest entry time, block), from entries rxr.zsh wrote
-    for b, es in all_panes() if panes is None else panes:
-        for e in es:
-            if shell_owned(e) and int_(e['t0']) > owner.get(e['spid'], (0, None))[0]:
-                owner[e['spid']] = (int_(e['t0']), b)
+def legacy_owners():
+    """Old shells have only TSV evidence. Read it before history folding."""
+    owners = {}
+    for block, rows in all_panes(unmerged=True):
+        for row in rows:
+            if not shell_owned(row):
+                continue
+            pid, start = int_(row['spid']), int_(row['t0'])
+            previous, owner = owners.get(pid, (0, None))
+            if start > previous:
+                owners[pid] = start, block
+            elif start == previous and block != owner:
+                owners[pid] = start, None
+    return {pid: block for pid, (_, block) in owners.items()}
+
+
+def codex_panes(tuis, cwd):
+    legacy = None
     for tui in tuis:
         chain = ancestors(tui)
         if not chain or chain[0][1] != 'codex' or codex_role(chain[0][2]) != 'cli':
-            continue  # the PID may have been reused while waiting for Rex
+            continue
         for pid, comm, _ in chain[1:]:
-            if str(pid) in owner:
-                yield owner[str(pid)][1], tui, pid
-                break
-            if agent_of(comm):
-                break  # this codex was started from inside another agent
+            if agent_of(comm) or comm in ('tmux', 'screen'):
+                break  # nested inside another agent or terminal multiplexer
+            if comm.lstrip('-') != 'zsh':
+                continue
+            owner = shell_owner(STATE, pid)
+            if owner is None:
+                if legacy is None:
+                    legacy = legacy_owners()
+                if pid not in legacy:
+                    continue
+                owner = legacy[pid], ''
+            block, generation = owner
+            if block:
+                yield Execution(Pane(block, pid, generation), tui, cwd)
+            break
+
+
+def process_identities(pids):
+    """Fingerprint the terminal and process lifetime without reading argv."""
+    if not pids:
+        return {}
+    output = subprocess.run(['ps', '-o', 'pid=,tty=,lstart=', '-p', ','.join(map(str, pids))],
+                            env=dict(os.environ, LC_ALL='C', TZ='UTC'), capture_output=True,
+                            text=True, timeout=3).stdout
+    identities = {}
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) >= 3:
+            identities[int_(fields[0])] = ' '.join(fields[1:])
+    return identities
+
+
+def defer_codex(attempt):
+    # Publish before handing off. An uncontested client can commit immediately.
+    # A timed-out lock still leaves the ID for a subsequent verified retry.
+    with session_lock(attempt.session.sid) as acquired:
+        pending.publish(STATE, attempt)
+        if acquired and attempt.direct and bind_codex(attempt, attempt.candidates[0]):
+            return
+    # SessionStart must return before Codex can publish its first resume record.
+    subprocess.Popen([sys.executable, '-IB', __file__, 'codex-match', attempt.session.sid, str(attempt.started)],
+                     cwd='/', start_new_session=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def rex_records(block, method, tui):
@@ -1008,19 +1081,20 @@ def wait_for_codex(blocks, seconds):
     time.sleep(max(0, end - time.monotonic()))
 
 
-def codex_reports(panes):
+def codex_reports(candidates):
     """Use short retries for startup and older Rex servers. A busy TUI may
     publish its first ID only after the first turn, however long it takes."""
     delays = iter((0.2, 0.5, 1, 2, 4, 8, 8, 15, 15, 30, 30))
     deadline = time.monotonic() + 120
     final = False
     while True:
-        reports = {(b, pid, shell): codex_report(b, pid) for b, pid, shell in panes}
+        reports = {c: codex_report(c.execution.pane.block, c.execution.pid) for c in candidates}
         yield reports
         if final:
             return
         delay = next(delays, None)
-        busy = [b for (b, pid, _), sid in reports.items() if not sid and codex_busy(b, pid)]
+        unreported = (c.execution for c, sid in reports.items() if not sid)
+        busy = [e.pane.block for e in unreported if codex_busy(e.pane.block, e.pid)]
         if busy:
             wait_for_codex(busy, delay or 60)
         elif delay and time.monotonic() + delay < deadline:
@@ -1031,36 +1105,99 @@ def codex_reports(panes):
             time.sleep(1)
 
 
-def codex_match(sid, tuis):
-    """Reconcile just the original candidates. Skip missing or conflicting reports."""
-    started = int_(os.environ.get('RXR_CODEX_START_NS'), time.time_ns())
-    cwd = os.environ['RXR_CODEX_CWD']
-    if sys.platform == 'darwin':
-        # The shared app-server may have started outside Rex, with a shorter PATH.
-        os.environ['PATH'] += ':/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS'
-    # Snapshot once. A pane already rewritten since SessionStart is too late to identify.
-    records = dict(all_panes())
-    panes = []
-    for block, tui, shell in codex_panes(tuis, records.items()):
+def matching_executions(candidates):
+    """Revalidate originals only. A PID, shell or terminal may have been recycled."""
+    if not candidates:
+        return []
+    cwd = candidates[0].execution.cwd
+    pids = [c.execution.pid for c in candidates if alive(c.execution.pid)]
+    identities = process_identities(pids)
+    current = [c for c in candidates if identities.get(c.execution.pid) == c.process]
+    tuis = codex_candidates(cwd, [c.execution.pid for c in current])
+    valid = set(codex_panes(tuis, cwd))
+    return [c for c in current if c.execution in valid]
+
+
+def session_lock(sid, wait=None):
+    # Always take the session lock before the pane lock, including worker commits.
+    return locked(os.path.join(STATE, '.lock-resume'), wait=wait, byte=zlib.crc32(os.fsencode(sid)))
+
+
+def attempts_for(sid):
+    return list(pending.outstanding(STATE, UUID_RE, sid))
+
+
+def consume_attempts(attempts):
+    for attempt in attempts:
         with contextlib.suppress(OSError):
-            if os.stat(pane_file(block)).st_mtime_ns <= started:
-                panes.append((block, tui, shell))
-    if not panes:
-        return
-    for reports in codex_reports(panes):
-        hits = [pane for pane, reported in reports.items() if reported == sid]
-        # A report or its TUI can change while querying other panes. Validate hits together.
-        pids = [tui for block, tui, _ in hits if alive(tui) and codex_report(block, tui) == sid]
-        current = codex_candidates(cwd, pids)
-        if not current:
+            pending.discard(STATE, attempt)
+
+
+def retry_pending(block=None):
+    """One look at the original clients. Never wait for a turn on the prompt path."""
+    reports = {}
+    for attempt in pending.outstanding(STATE, UUID_RE):
+        if block and not any(c.execution.pane.block == block and alive(c.execution.pid) for c in attempt.candidates):
             continue
-        matches = set(hits).intersection(codex_panes(current, records.items()))
-        if len(matches) > 1:
+        try:
+            codex_match(attempt, cache=reports)
+        except (OSError, subprocess.SubprocessError) as exc:
+            note('hook codex retry: %s' % type(exc).__name__)
+
+
+def current_reports(candidates, cache):
+    """Reuse probes within a single list request, never for final confirmation."""
+    reports = {}
+    for candidate in candidates:
+        execution = candidate.execution
+        if not alive(execution.pid):
+            continue
+        key = execution.pane.block, execution.pid
+        if key not in cache:
+            cache[key] = codex_report(*key)
+        reports[candidate] = cache[key]
+    return reports
+
+
+def codex_match(attempt, wait=False, cache=None):
+    sid = attempt.session.sid
+    if wait:
+        checks = codex_reports(attempt.candidates)
+    else:
+        checks = [current_reports(attempt.candidates, cache if cache is not None else {})]
+    for reports in checks:
+        if not pending.exists(STATE, attempt):
             return
-        if matches:
-            block, tui, shell = matches.pop()
-            record_start(pane_file(block), 'codex', sid, tui, shell, cwd, '-', expected_rows=records[block])
+        hits = matching_executions([c for c, reported in reports.items() if reported == sid])
+        if not hits:
+            continue
+        if len(hits) == 1:
+            confirm_codex(attempt, hits[0])
+        return
+
+
+def confirm_codex(attempt, candidate):
+    execution = candidate.execution
+    pane = execution.pane
+    sid = attempt.session.sid
+    with session_lock(sid) as acquired:
+        if not acquired or not pending.exists(STATE, attempt):
             return
+        if codex_report(pane.block, execution.pid) != sid:
+            return
+        bind_codex(attempt, candidate)
+
+
+def bind_codex(attempt, candidate):
+    """The caller holds the session lock. Consume only this and earlier starts."""
+    execution = candidate.execution
+    pane = execution.pane
+    sid = attempt.session.sid
+    if not record_start(pane_file(pane.block), 'codex', sid, execution.pid, pane.shell,
+                        execution.cwd, '-', expected=candidate, started=attempt.started):
+        return False
+    consume_attempts(a for a in attempts_for(sid) if a.started <= attempt.started)
+    return True
 
 
 def record_end(path, agent, sid, data, lcwd):
@@ -1088,32 +1225,54 @@ def _record_end(path, agent, sid, data, lcwd):
     save(path, entries)
 
 
-def record_start(path, agent, sid, apid, spid, cwd, lcwd, expected_rows=None):
-    """The pane's row of the agent process apid now carries session sid. The same process
-    starting another session (/clear, /new, /resume, ...) moves its row to the new id."""
-    with locked(lock_file(path)) as acquired:
-        if expected_rows is not None:
-            # Compare the shell's commands under the write lock, ignoring history timestamps.
-            def commands(rows):
-                return [(e['key'], e['state'], e['apid'], e['sid']) for e in rows if e['spid'] == str(spid)]
+def can_bind(rows, candidate, started):
+    """Two starts can race from one snapshot. Only advance that exact execution."""
+    execution = candidate.execution
+    shell = execution.pane.shell
+    digest = pending.snapshot(rows, shell)
+    unchanged = digest == candidate.snapshot
+    current = latest(row for row in rows if row['spid'] == str(shell) and row['state'] == 'run'
+                     and row['apid'] == str(execution.pid) and row['kind'] == 'codex')
+    if not current:
+        return unchanged
+    previous = re.fullmatch(r'c([0-9]{1,20}):([0-9a-f]{64})h?', current['flags'])
+    if not previous:
+        return unchanged
+    return int(previous[1]) < started and (unchanged or previous[2] == pending.transition(candidate.snapshot, digest))
 
-            if not acquired or not alive(apid) or commands(load(path)) != commands(expected_rows):
-                return
-        if not _record_start(path, agent, sid, apid, spid, cwd, lcwd):
-            return
+
+def record_start(path, agent, sid, apid, spid, cwd, lcwd, expected=None, started=None):
+    """Return true for a committed or already identical binding."""
+    with locked(lock_file(path)) as acquired:
+        if agent == 'codex' and not acquired:
+            return False
+        rows = load(path)
+        binding = None
+        if expected is not None:
+            if not alive(apid):
+                return False
+            pane = expected.execution.pane
+            if pane.generation and shell_owner(STATE, spid) != (pane.block, pane.generation):
+                return False
+            if not can_bind(rows, expected, started):
+                return any(row['spid'] == str(spid) and row['apid'] == str(apid)
+                           and (row['kind'], row['sid']) == (agent, sid) for row in rows)
+            binding = started, expected.snapshot
+        if not _record_start(path, rows, agent, sid, apid, spid, cwd, lcwd, binding):
+            return True
     seen = os.path.join(STATE, '.seen-' + agent)
     with open(seen, 'a'):
         os.utime(seen)
+    return True
 
 
-def _record_start(path, agent, sid, apid, spid, cwd, lcwd):
-    entries = load(path)
+def _record_start(path, entries, agent, sid, apid, spid, cwd, lcwd, binding):
     now = int(time.time())
     state = 'unk' if agent == 'agy' else 'run'  # what a start leaves a row the shell does not own in
     # An interrupted row can outlive its process and see its PID reused by a new shell.
     e = latest(x for x in entries if x['apid'] == str(apid) and x['spid'] == str(spid)
                and x['kind'] == agent and x['state'] in ('run', 'unk'))
-    if (e and e['sid'] == sid and now - int_(e['t1']) < 60 and e['lcwd'] == clean(lcwd)
+    if (not binding and e and e['sid'] == sid and now - int_(e['t1']) < 60 and e['lcwd'] == clean(lcwd)
             and (shell_owned(e) or e['state'] == state)):
         return False  # agy PreInvocation fires every turn; nothing new
     if not e:
@@ -1129,7 +1288,12 @@ def _record_start(path, agent, sid, apid, spid, cwd, lcwd):
     else:
         e['flags'] = '-'
     e.update(kind=agent, sid=sid, apid=apid, cwd=cwd or e.get('cwd'), lcwd=lcwd, t1=now)
-    save(path, fold_into(e, entries))
+    entries = fold_into(e, entries)
+    if binding:
+        started, before = binding
+        digest = pending.transition(before, pending.snapshot(entries[-MAX:], spid))
+        e['flags'] = 'c%d:%s%s' % (started, digest, 'h' if 'h' in e.get('flags', '') else '')
+    save(path, entries)
     return True
 
 
@@ -1179,7 +1343,7 @@ def safe(s):
 
 
 def name_of(kind):
-    return NAMES.get(kind) or safe(kind)
+    return AGENTS[kind].name if kind in AGENTS else safe(kind)
 
 
 def tilde(p):
@@ -1212,7 +1376,7 @@ def display_ids(panes):
 
 
 def native_argv(kind, sid):
-    return [w.replace('{}', sid) for w in NATIVE[kind]]
+    return [w.replace('{}', sid) for w in AGENTS[kind].native]
 
 
 def resume_line(kind, sid):
@@ -1238,7 +1402,7 @@ def mask(cmd):
 
 
 def has_id(e):
-    return e['kind'] in NATIVE and e['sid'] != '-'
+    return e['kind'] in AGENTS and e['sid'] != '-'
 
 
 def times(e):
@@ -1256,7 +1420,7 @@ def state_label(e, short=False):
     st = e['state']
     if st in ('run', 'unk') and e['kind'] != 'cmd' and alive(e['apid']):
         pr = proc(e['apid'])
-        if pr and (e['kind'] not in NATIVE or agent_of(pr[1]) == e['kind']):
+        if pr and (e['kind'] not in AGENTS or agent_of(pr[1]) == e['kind']):
             return t('running'), YELLOW
     if st == 'run' and e['apid'] == '-' and alive(e['spid']):
         return t('running'), YELLOW
@@ -1267,138 +1431,12 @@ def state_label(e, short=False):
     return t('unknown'), GRAY
 
 
-def claude_transcripts(sid):
-    return glob.glob(os.path.join(glob.escape(CLAUDE), 'projects', '*', glob.escape(sid) + '.jsonl'))
-
-
-def latest_file(paths):
-    def mtime(p):
-        try:
-            return os.stat(p).st_mtime
-        except OSError:
-            return -1
-    return max(paths, key=mtime, default=None)
-
-
-def claude_cwd(sid):
-    """Where a Claude session is now, or None. `/cd` (Claude Code 2.1.169+) moves the
-    transcript to the new project and changes the session's directory, so the launch dir rxr
-    recorded can be stale. Read from the tail of the newest transcript: the target of the last
-    `relocated` record, else the last cwd whose project is the transcript's (not a
-    subdirectory a command cd'ed into). Only a directory that exists counts."""
-    path = latest_file(claude_transcripts(sid))
-    if not path:
-        return None
-    try:
-        with open(path, 'rb') as f:
-            f.seek(max(0, os.fstat(f.fileno()).st_size - 65536))
-            tail = f.read().decode('utf-8', 'replace').split('\n')
-    except OSError:
-        return None
-    project = os.path.basename(os.path.dirname(path))
-    moved, same = [], []
-    for line in tail:
-        try:
-            d = json.loads(line)
-        except ValueError:
-            continue  # also the first, cut line of the tail
-        if not isinstance(d, dict):
-            continue
-        if d.get('type') == 'relocated' and isinstance(d.get('relocatedCwd'), str):
-            moved.append(d['relocatedCwd'])
-        cwd = d.get('cwd')
-        if isinstance(cwd, str) and re.sub(r'[^A-Za-z0-9]', '-', cwd) == project:
-            same.append(cwd)
-    for x in moved[-1:] + same[-1:]:
-        if x.startswith('/') and os.path.isdir(x):
-            return x
-    return None
-
-
 def stored(kind, sid):
-    """Whether the agent still has session sid: True, False, or None when it can't be told
-    (codex keeps threads in several stores; an opencode database that can't be read)."""
-    if kind == 'claude':
-        return bool(claude_transcripts(sid))
-    if kind == 'agy':
-        return os.path.exists(os.path.join(AGY, 'conversations', sid + '.db'))
-    if kind == 'codex':
-        return True if codex_files(sid) else None
-    if kind == 'copilot':
-        return os.path.isdir(os.path.join(COPILOT, 'session-state', sid))
-    if kind == 'pi':
-        return bool(pi_files(sid))
-    if kind == 'opencode':
-        return opencode_has(sid)
-    return None
+    return AGENTS[kind].lookup(sid) if kind in AGENTS else None
 
 
 def transcript_exists(kind, sid):
     return stored(kind, sid) is not False
-
-
-def pi_files(sid):
-    """Pi's session files of sid: <sessions>/--<cwd>--/<time>_<sid>.jsonl, or flat in a
-    session directory chosen by PI_CODING_AGENT_SESSION_DIR or the sessionDir setting."""
-    roots = [os.path.join(PI, 'sessions')]
-    for d in (os.environ.get('PI_CODING_AGENT_SESSION_DIR'),
-              read_fields(os.path.join(PI, 'settings.json'), ('sessionDir',)).get('sessionDir')):
-        if isinstance(d, str) and d[:1] in ('/', '~'):
-            roots.append(os.path.expanduser(d))
-    name = '*_%s.jsonl' % glob.escape(sid)
-    return [p for r in roots for p in glob.glob(os.path.join(glob.escape(r), name))
-            + glob.glob(os.path.join(glob.escape(r), '*', name))]
-
-
-def opencode_dbs():
-    """opencode's databases: $OPENCODE_DB, else opencode.db and the per-channel
-    opencode-<channel>.db of its data directory (opencode 1.x and 2.x)."""
-    db = os.environ.get('OPENCODE_DB', '')
-    if db == ':memory:':
-        return []  # no session survives the process
-    if db:
-        return [db if db.startswith('/') else os.path.join(OPENCODE, db)]
-    return glob.glob(os.path.join(glob.escape(OPENCODE), 'opencode*.db'))
-
-
-def opencode_has(sid):
-    """Two exact read-only queries per database: which of session_v2 (opencode 2.x) and
-    session (1.x) exist, then whether the session's row is in session_v2 when there, else in
-    session. Nothing else is read. False without any database, None when none of them can be
-    read."""
-    import sqlite3
-    from urllib.parse import quote
-    answers = []
-    for db in opencode_dbs():
-        if not os.path.isfile(db):
-            continue
-        try:
-            con = sqlite3.connect('file:%s?mode=ro' % quote(db, safe='/'), uri=True, timeout=1)
-            try:
-                tables = {r[0] for r in con.execute(
-                    "select name from sqlite_master where type = 'table' and name in ('session_v2', 'session')"
-                )}
-                table = 'session_v2' if 'session_v2' in tables else ('session' if 'session' in tables else None)
-                if table is None:
-                    answers.append(None)
-                else:
-                    answers.append(con.execute('select 1 from %s where id = ?' % table, (sid,)).fetchone() is not None)
-            finally:
-                con.close()
-        except sqlite3.Error:
-            answers.append(None)
-    if True in answers:
-        return True
-    return False if False in answers or not answers else None
-
-
-def codex_files(sid):
-    base = os.path.join(HOME, '.codex')
-    pat = 'rollout-*-%s.jsonl' % glob.escape(sid)
-    files = glob.glob(os.path.join(base, 'sessions', '*', '*', '*', pat))
-    files += glob.glob(os.path.join(base, 'archived_sessions', pat))
-    lock = os.path.join(base, 'thread-writer-locks', sid + '.lock')
-    return files + ([lock] if os.path.exists(lock) else [])
 
 
 # ---------------------------------------------------------------- rex layout
@@ -1462,6 +1500,7 @@ def boot():
     block = os.environ.get('REX_BLOCK', '')
     if not in_pane(block):
         return 0
+    retry_pending(block)
     path = pane_file(block)
     entries = load(path)
     if not entries:
@@ -1523,8 +1562,8 @@ def boot():
         with locked(lock_file(path)):
             fresh = load(path)  # re-read: an agent hook may have written meanwhile
             for e in fresh:
-                if e['key'] == subj['key']:
-                    e['flags'] = flags
+                if e['key'] == subj['key'] and e['sid'] == sid and 'h' not in e['flags']:
+                    e['flags'] = e['flags'].replace('-', '') + 'h'
             save(path, fresh)
     for o in out:
         print(o)
@@ -1599,13 +1638,16 @@ def cmd_state(e):
 
 def can_prefill(e):
     # opencode 2.x can create a new session for a deleted ID on the first prompt.
-    return has_id(e) and (e['kind'] != 'opencode' or transcript_exists(e['kind'], e['sid']))
+    return has_id(e) and (not AGENTS[e['kind']].check_before_launch or transcript_exists(e['kind'], e['sid']))
 
 
 def ui(args):
     if args and args[0] == '-a':
+        retry_pending()
         return show_all()
     block = os.environ.get('REX_BLOCK', '')
+    if in_pane(block):
+        retry_pending(block)
     entries = load(pane_file(block)) if in_pane(block) else []
     entries = sorted(entries, key=lambda e: int_(e['t0']))[::-1]  # ties: file order is run order
     if not entries and not args:
@@ -1662,21 +1704,26 @@ def print_table(entries, ids, mark=None, indent='  '):
 
 def seen_line():
     parts = []
-    for a in SHORT:
+    for a, agent in AGENTS.items():
         try:
-            parts.append('%s %s' % (SHORT[a], when(os.stat(os.path.join(STATE, '.seen-' + a)).st_mtime)))
+            parts.append('%s %s' % (agent.short, when(os.stat(os.path.join(STATE, '.seen-' + a)).st_mtime)))
         except OSError:
-            parts.append(t('seen.never', SHORT[a]))
+            parts.append(t('seen.never', agent.short))
     return t('seen') + ' · '.join(parts)
 
 
 def show_all():
     panes = [(b, es) for b, es in all_panes() if es]
-    if not panes:
+    known = {e['sid'] for _, rows in panes for e in rows if e['kind'] == 'codex'}
+    unassigned = {}
+    for attempt in pending.outstanding(STATE, UUID_RE):
+        if attempt.session.sid not in known:
+            unassigned.setdefault(attempt.session.sid, attempt.candidates[0].execution.cwd)
+    if not panes and not unassigned:
         err(t('all.empty'))
         return 0
     panes.sort(key=lambda p: max(int_(e['t0']) for e in p[1]))  # most recent pane last, by the prompt
-    labels = pane_labels()
+    labels = pane_labels() if panes else {}
     here = os.environ.get('REX_BLOCK', '')
     ids = display_ids(panes)
     for b, es in panes:
@@ -1687,7 +1734,12 @@ def show_all():
         err(c(GRAY, '── ' + head))
         print_table(sorted(es, key=lambda e: int_(e['t0']))[::-1], ids)
         err('')
-    if not labels:
+    if unassigned:
+        err(c(YELLOW, t('all.pending')))
+        for sid, cwd in unassigned.items():
+            err('  ' + sid + '  ' + tilde(cwd))
+        err('')
+    if panes and not labels:
         err(c(GRAY, t('all.no_rex')))
     err('  ' + c(GRAY, seen_line()))
     err('  ' + c(GRAY, t('all.hint')))
@@ -1710,31 +1762,60 @@ def find_session(arg, panes):
         return kind, sid, e, b
     if not SID_RE.match(arg):
         return None, None, None, None
-    for kind in SHORT:  # a full id only, in the agents' own stores
+    for kind in AGENTS:  # a full id only, in the agents' own stores
         if stored(kind, arg):
             return kind, arg, None, None
     return None, None, None, None
 
 
-def running(kind, sid, panes=None):
+def claude_activity(sid):
     pids = set()
-    resumed = set()
-    if kind == 'claude':
-        for p in glob.glob(os.path.join(CLAUDE, 'sessions', '*.json')):
-            sj = read_fields(p, ('sessionId', 'pid'))
-            if sj.get('sessionId') == sid and alive(sj.get('pid')):
-                pr = proc(sj['pid'])
-                if pr and agent_of(pr[1]) == 'claude':
-                    pids.add(int(sj['pid']))
-    elif kind == 'codex':
-        # A shared app-server caches disconnected sessions. Native resume can rejoin
-        # them immediately. An independent writer or another live TUI still counts.
-        holders = lsof_pids(kind, codex_files(sid))
-        pids.update(p for p in holders if not is_codex_daemon(p))
-        if holders and not pids:
-            resumed.update(codex_resuming(sid))
-    elif kind == 'agy':
-        pids.update(lsof_pids(kind, [os.path.join(AGY, 'presence', sid + '.lock')]))
+    for path in glob.glob(os.path.join(glob.escape(CLAUDE), 'sessions', '*.json')):
+        info = read_fields(path, ('sessionId', 'pid'))
+        if info.get('sessionId') == sid and alive(info.get('pid')):
+            pr = proc(info['pid'])
+            if pr and agent_of(pr[1]) == 'claude':
+                pids.add(int(info['pid']))
+    return Activity(pids, set())
+
+
+def codex_activity(sid):
+    # The shared server can cache a disconnected session. Only independent
+    # writers or an actual interactive client prevent another resume.
+    holders = lsof_pids('codex', codex_files(HOME, sid))
+    writers = {p for p in holders if not is_codex_daemon(p)}
+    return Activity(writers, set(codex_resuming(sid)) if holders and not writers else set())
+
+
+def agy_activity(sid):
+    path = os.path.join(AGY, 'presence', sid + '.lock')
+    return Activity(set(lsof_pids('agy', [path])), set())
+
+
+# Order is the display and full-ID lookup order. Only detectors with evidence
+# beyond the shared execution history need a process-specific implementation.
+AGENTS = {
+    'claude': Agent('Claude Code', 'Claude', ('claude', '--resume', '{}'), ('-r', '--resume'),
+                    resolve_claude, lambda sid: bool(claude_transcripts(CLAUDE, sid)), claude_activity),
+    'agy': Agent('agy', 'agy', ('agy', '--resume', '{}'), ('-r', '--resume', '--conversation'),
+                 resolve_local, lambda sid: os.path.exists(os.path.join(AGY, 'conversations', sid + '.db')),
+                 agy_activity),
+    'codex': Agent('Codex', 'Codex', ('codex', 'resume', '{}'), (),
+                   resolve_codex, lambda sid: True if codex_files(HOME, sid) else None, codex_activity),
+    'copilot': Agent('Copilot CLI', 'Copilot', ('copilot', '--resume={}'), ('-r', '--resume'),
+                     resolve_local, lambda sid: os.path.isdir(os.path.join(COPILOT, 'session-state', sid)),
+                     launcher=True),
+    'pi': Agent('Pi', 'Pi', ('pi', '--session', '{}'), ('--session',),
+                resolve_local, lambda sid: bool(pi_files(PI, sid))),
+    'opencode': Agent('opencode', 'opencode', ('opencode', '-s', '{}'), ('-s', '--session'),
+                      resolve_local, lambda sid: opencode_has(OPENCODE, sid), launcher=True,
+                      check_before_launch=True),
+}
+
+
+def running(kind, sid, panes=None):
+    detect = AGENTS[kind].detect
+    pids, resumed = detect(sid) if detect else Activity(set(), set())
     me = os.environ.get('RXR_SPID', '')
     agents = {}
     for _, es in all_panes() if panes is None else panes:
@@ -1858,45 +1939,73 @@ def _resume(args):
         if not target:
             return resume_lookup_error(arg, kind)
     # Lock the full ID. Older versions lock the whole file and still conflict.
-    byte = zlib.crc32(os.fsencode(target))
-    with locked(os.path.join(STATE, '.lock-resume'), wait=15, byte=byte) as acquired:
+    with session_lock(target, wait=15) as acquired:
         if not acquired:
             err(t('resume.lock'))
             return 1
+        attempts = attempts_for(target) if UUID_RE.fullmatch(target) else []
         panes = list(all_panes())
         kind, sid, e, _ = find_session(arg, panes)
+        if attempts and arg == target and not e and kind in (None, 'codex'):
+            kind, sid = 'codex', target
+            e = {'cwd': attempts[0].candidates[0].execution.cwd}
         if not sid:
             return resume_lookup_error(arg, kind)
         if sid != target:  # The prefix now points to a session we didn't lock.
             err(t('resume.lock'))
             return 1
         pids = running(kind, sid, panes)
+        if kind == 'codex':
+            # Include a publication that outlasted its wait for our lock.
+            attempts = attempts_for(sid)
+        if kind == 'codex' and attempts:
+            try:
+                pids = sorted(set(pids).union(pending_clients(attempts)))
+            except (OSError, subprocess.SubprocessError):
+                err(t('resume.pending'))
+                return 1
         if not pids:
-            return go(kind, sid, e)
+            return go(kind, sid, e, attempts if kind == 'codex' else ())
     refuse(pids)
     return 1
 
 
-def go(kind, sid, e):
+def pending_clients(attempts):
+    """Unreported clients may already own this ID even if their history has no binding."""
+    candidates = {c for a in attempts for c in a.candidates if alive(c.execution.pid)}
+    identities = process_identities({c.execution.pid for c in candidates})
+    for candidate in candidates:
+        execution = candidate.execution
+        identity = identities.get(execution.pid)
+        if identity and identity != candidate.process:
+            continue  # a different process now uses this PID
+        if not identity:
+            raise OSError('cannot verify live client')
+        reported = codex_report(execution.pane.block, execution.pid)
+        if not reported or reported == attempts[0].session.sid:
+            yield execution.pid
+
+
+def go(kind, sid, e, attempts=()):
     """Claim the session for this shell and tell rxr.zsh to run the agent's resume command."""
-    if kind == 'opencode' and not transcript_exists(kind, sid):
+    if AGENTS[kind].check_before_launch and not transcript_exists(kind, sid):
         err(t('resume.opencode_missing', safe(sid)))
         return 1
     rec = e['cwd'] if e and e['cwd'] != '-' else None
-    rec = (claude_cwd(sid) if kind == 'claude' else None) or rec  # after a /cd: where the session is now
+    rec = (claude_cwd(CLAUDE, sid) if kind == 'claude' else None) or rec  # after a /cd: where the session is now
     cwd = rec if rec and os.path.isdir(rec) else os.getcwd()
     if cwd != rec:
         err(c(GRAY, t('resume.dir_gone' if rec else 'resume.no_dir', tilde(cwd))))
 
     def launch():
-        err(c(GRAY, t('resume.go', dir=tilde(cwd), name=NAMES[kind], sid=safe(sid))))
+        err(c(GRAY, t('resume.go', dir=tilde(cwd), name=AGENTS[kind].name, sid=safe(sid))))
         print('\t'.join(['X', cwd] + native_argv(kind, sid)), flush=True)
         return 0
 
-    return claim(dict(kind=kind, sid=sid, cwd=cwd, flags='-'), launch)
+    return claim(dict(kind=kind, sid=sid, cwd=cwd, flags='-'), launch, attempts)
 
 
-def claim(fields, launch=None):
+def claim(fields, launch=None, attempts=()):
     """Tag the shell's running `rxr resume` row with the session (fields) right away, as agy
     only reports a resumed conversation at its next model call; None: remove that row."""
     spid, block = os.environ.get('RXR_SPID', ''), os.environ.get('REX_BLOCK', '')
@@ -1920,11 +2029,14 @@ def claim(fields, launch=None):
         e.update(fields)
         try:
             save(path, fold_into(e, entries))
-            return launch()
+            result = launch()
         except KeyboardInterrupt:
             # Restore the rows folded into the claim before releasing the pane lock.
             save(path, previous)
             raise
+        # Once cleanup begins, the claim is the durable copy of the session.
+        consume_attempts(attempts)
+        return result
 
 
 def show_help():
@@ -2050,6 +2162,8 @@ def setup(args):
 # ---------------------------------------------------------------- gc
 
 def gc():
+    clean_owners(STATE)
+    pending.expire(STATE, KEEP_CLOSED)
     try:
         live = set()
         for s in rex_json('ls')['sessions']:
@@ -2094,9 +2208,14 @@ def main(argv):
     cmd, args = (argv[0], argv[1:]) if argv else ('help', [])
     if cmd == 'hook' and len(args) == 2:
         return hook(*args)
-    if cmd == 'codex-match' and len(args) >= 3 and UUID_RE.fullmatch(args[0]):
+    if cmd == 'codex-match':
         try:
-            codex_match(args[0], [int(pid) for pid in args[1:]])
+            if len(args) == 2 and UUID_RE.fullmatch(args[0]) and args[1].isdigit():
+                attempt = pending.read_attempt(STATE, args[0], int(args[1]))
+                if attempt:
+                    if sys.platform == 'darwin':
+                        os.environ['PATH'] += ':/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS'
+                    codex_match(attempt, wait=True)
         except Exception as exc:
             note('hook codex match: %s' % type(exc).__name__)
         return 0

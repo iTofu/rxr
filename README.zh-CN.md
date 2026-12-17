@@ -110,6 +110,8 @@ Codex 在你批准之前不会执行新加的 hook：装完后打开 Codex，运
 
 Codex 使用共享后台进程时，rxr 按工作目录查找交互式终端，也支持 `-C` 和 `--cd` 指定的含空格目录。多个终端匹配时，rxr 在后台向 Rex 查询 `program_resume_records`。新会话可能到首轮结束才上报。只要 Rex 显示候选进程仍在工作或等待用户确认，且该进程尚未上报会话，rxr 就继续等待恢复事件并定期复查。只有 OSC 7577 上报的进程号和会话 ID 能唯一确定窗格时才记录。接回命令由 rxr 根据 ID 生成。
 
+找到交互式终端后，rxr 会先把完整会话 ID、启动目录和候选进程的身份信息暂存到私有目录 `$XDG_STATE_HOME/rxr/.pending/`（默认 `~/.local/state/rxr/.pending/`）。只有一个候选时通常会立即确认归属。如果获取锁超时或匹配进程提前退出，查看窗格历史或运行 `rxr -a` 时会重新核对原来的客户端。客户端已经退出或上报冲突时，`rxr -a` 会单独列出待确认的 ID。可以用 `rxr resume <完整会话 ID>` 手动接回。自动预填需要先确认会话归属。
+
 旧版 Codex 或 Rex 可能缺少这项上报。`--worktree` 启动的共享终端也可能无法按目录定位。若列表里只有普通命令，可以在原目录执行 `rxr resume <完整会话 ID>`。直接敲的 `codex resume <ID>` 也能从命令行识别。
 
 Copilot CLI、Pi、opencode：
@@ -147,7 +149,7 @@ make install          # 或者：python3 install.py
 
 安装脚本做这几件事：
 
-- 把 `rxr-core`、`rxr.zsh` 和 opencode 1.x 插件 `rxr-opencode.ts` 复制到 `~/.local/share/rxr/`（即 `$XDG_DATA_HOME/rxr`）；
+- 把 `rxr-core`、配套的 Python 模块、`rxr.zsh` 和 opencode 1.x 插件 `rxr-opencode.ts` 复制到 `~/.local/share/rxr/`（即 `$XDG_DATA_HOME/rxr`）；
 - 在 `~/.zshrc`（设了 `ZDOTDIR` 时是 `$ZDOTDIR/.zshrc`，环境变量或 `~/.zshenv` 里设的都算）末尾加一行以 `# rxr` 结尾的配置，只在 Rex 窗格里的交互式 shell 中加载 `rxr.zsh`；
 - 加上前面表格里的 hook 条目。Claude Code 和 Codex 只加 rxr 自己的 handler，你自己的 handler 原样保留，在同一个分组里也不动。Antigravity CLI 则单独加一个名为 `rxr` 的分组。opencode 会写入 `plugins/rxr/tui.ts`（供 2.x 自动发现，不碰 `cli.json`），并在 `tui.json(c)` 的 `plugin` 末尾加一项（保持你的插件顺序；如果已有 `cli.json` 且没有 `tui.json` / `tui.jsonc`，则跳过创建 `tui.json`）。Copilot CLI 的 hook 文件、Pi 的扩展和 opencode 的 `plugins/rxr/tui.ts` 都是 rxr 自己的文件，整个写入（里面写着装好的 `rxr-core` 的路径）。同名但不是 rxr 写的文件不会被改动。
 
@@ -223,11 +225,12 @@ rxr config unset lang      # 恢复默认
 - agent 的 hook 调用 `rxr-core hook <agent> <start|end>`，记录交互式会话的 ID、进程和启动目录。rxr 跳过子 agent 和批处理任务。核心会把 hook 异常发生的时间和错误类型写入 `.hook-log`。Pi 和 opencode 的上报进程运行超过 3 秒时，插件会终止该进程，等它退出后再发送下一条上报。
 - Rex 用 `REX_BLOCK` 标识窗格。每个窗格的记录保存在 `~/.local/state/rxr/<窗格 ID>`（即 `$XDG_STATE_HOME/rxr`），最多 10 条。普通命令保留最新 3 条和仍在运行的命令。日常记录写入等锁超时后可以继续，接回会话时必须取得所需的锁。
 - 新 shell 出第一个提示符时，如果写下这个窗格最后一条记录的 shell 已经不在了，rxr 就当作发生了重启，显示上面的提示。
-- 每天一次，`rxr-core gc` 向 Rex 查询哪些窗格还在。已关闭窗格的记录，在 rxr 第一次发现它关闭的 90 天后删除。连不上 Rex 时什么都不删。
+- 新开的 Rex 交互式 shell 在运行期间会持有私有文件 `.shell-<进程号>` 的锁。即使最后一条命令已被合并或淘汰，rxr 依然能定位窗格。对升级前打开的 shell，rxr 读取原始历史行来判断归属。
+- 每天一次，`rxr-core gc` 向 Rex 查询哪些窗格还在。已关闭窗格的记录，在 rxr 第一次发现它关闭的 90 天后删除。连不上 Rex 时保留窗格历史。每日清理还会移除失效的 shell 标记以及超过 90 天的待确认记录，这两项可以离线完成。
 
 每条记录包含：开始时间和最后更新时间、状态、退出码、agent 名或 `cmd`、会话 ID、shell 和 agent 的进程号、启动目录（Claude Code 还有最后所在目录）、敲下的命令原文（最多 300 个字符），以及重复次数。
 
-**隐私。** 记录只留在本机，rxr 不发任何网络请求。记录目录只有你自己能访问（`700`），每个记录文件是 `600`。以空格开头的命令不记，不管 `HIST_IGNORE_SPACE` 开没开；匹配 `$HISTORY_IGNORE` 的命令也不记。看起来含密钥的命令存成 `<程序名> [hidden]`，写到磁盘上的只有程序名。「看起来含密钥」指命令里任何位置出现 `token`、`key`、`secret`、`password`、`passwd`、`auth`、`bearer`（不分大小写，所以 `--author` 也算），或者有一串 20 个以上、不属于 UUID 或 opencode 会话 ID 的字母数字（ID 要单独成段才算，嵌在更长的一串字母数字里不算）。用空格开头启动的 agent，hook 照样会按会话 ID 记下它，只是不记命令行（Codex 要求这个窗格的 shell 之前记过别的命令）。
+**隐私。** 记录只留在本机，rxr 不发任何网络请求。记录目录只有你自己能访问（`700`），每个记录文件是 `600`。以空格开头的命令不记，不管 `HIST_IGNORE_SPACE` 开没开；匹配 `$HISTORY_IGNORE` 的命令也不记。看起来含密钥的命令存成 `<程序名> [hidden]`，写到磁盘上的只有程序名。「看起来含密钥」指命令里任何位置出现 `token`、`key`、`secret`、`password`、`passwd`、`auth`、`bearer`（不分大小写，所以 `--author` 也算），或者有一串 20 个以上、不属于 UUID 或 opencode 会话 ID 的字母数字（ID 要单独成段才算，嵌在更长的一串字母数字里不算）。用空格开头启动的 agent，hook 照样会按会话 ID 记下它，只是不记命令行。
 
 ## 和 Rex 自带的恢复一起用
 

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0 - 2026-12-18
+
+- Interactive Rex shells now identify their panes independently of command
+  history. Even when an older command is merged or removed, a live shell can
+  still identify a Codex session. Existing 13- and 14-column histories work.
+- rxr saves the Codex ID and original candidates before binding a session.
+  A lock timeout or a lost background matcher leaves a recoverable ID.
+  History views can retry interrupted matches. Run `rxr -a` to see unassigned IDs and use
+  `rxr resume <full session ID>` to recover one explicitly.
+- Six agents now share a registry for session lookup, process checks and native
+  resume commands. The installer ships the Python modules alongside the core.
+
+After upgrading, open a new Rex shell to enable its lifetime marker. Existing
+shells use the previous history-based lookup until they exit.
+
 ## 0.1.3 - 2026-12-18
 
 - Codex sessions in the same directory can report their ID after a long first

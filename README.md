@@ -110,6 +110,8 @@ Codex ignores new hooks until you approve them: after installing, open Codex, ru
 
 When Codex runs through a shared server, rxr matches interactive terminals by working directory, including `-C` and `--cd` paths with spaces. If several terminals match, rxr queries Rex's `program_resume_records` in the background. A new session may first report when its first turn ends. While Rex shows a candidate process working or waiting for input without a resume record, rxr listens for resume events and periodically checks again. It records the session only when the PID and session ID in the OSC 7577 reports identify a single pane. rxr builds the resume command from the ID.
 
+When it identifies interactive candidates, rxr saves the full session ID, launch directory and candidate identities in a private file under `$XDG_STATE_HOME/rxr/.pending/` (default `~/.local/state/rxr/.pending/`). A single match normally commits immediately. If a lock times out or the matcher exits early, opening the pane history or running `rxr -a` retries the match against the original clients. When the clients are gone or the reports conflict, `rxr -a` lists the unassigned IDs separately. Use `rxr resume <full session ID>` to choose one explicitly. A pending ID alone never triggers prefill.
+
 Older versions of Codex or Rex may lack these reports. A shared TUI started with `--worktree` may also be hard to locate by directory. If you see only a plain command, run `rxr resume <full session ID>` in the original directory. rxr also recognizes a typed `codex resume <ID>` from the command line.
 
 Copilot CLI, Pi and opencode:
@@ -147,7 +149,7 @@ Preview the changes first with `make dry-run` (`python3 install.py --dry-run`).
 
 The installer:
 
-- copies `rxr-core`, `rxr.zsh` and the opencode 1.x plugin `rxr-opencode.ts` to `~/.local/share/rxr/` (`$XDG_DATA_HOME/rxr`);
+- copies `rxr-core`, its adjacent Python modules, `rxr.zsh` and the opencode 1.x plugin `rxr-opencode.ts` to `~/.local/share/rxr/` (`$XDG_DATA_HOME/rxr`);
 - appends one line ending in `# rxr` to `~/.zshrc` (`$ZDOTDIR/.zshrc` when `ZDOTDIR` is set, in the environment or by `~/.zshenv`). It sources `rxr.zsh` in interactive shells inside a Rex pane;
 - adds the hook entries listed above. For Claude Code and Codex it adds only its own handlers; yours stay as they are, even in the same group. For Antigravity CLI it adds a group of its own named `rxr`. For opencode it writes `plugins/rxr/tui.ts` (auto-discovered by 2.x, without touching `cli.json`) and appends one entry to `tui.json(c)` `plugin` (keeping your plugins' order; skipped when `cli.json` exists and neither `tui.json` nor `tui.jsonc` does). Copilot CLI's hook file, Pi's extension and opencode's `plugins/rxr/tui.ts` are files of rxr's own, written whole (with the path of the installed `rxr-core` in them). A file of that name that rxr did not write is left alone.
 
@@ -223,11 +225,12 @@ A key the file does not set, or sets to a value rxr doesn't know, has its defaul
 - Agent hooks call `rxr-core hook <agent> <start|end>` to record the session ID, process and launch directory for interactive sessions. Sub-agents and batch jobs are skipped. The core logs hook exceptions in `.hook-log` with the time and error type. Pi and opencode stop a hook process after 3 seconds and wait for it to exit before sending the next report.
 - Rex's `REX_BLOCK` identifies the pane. Its record in `~/.local/state/rxr/<pane id>` (`$XDG_STATE_HOME/rxr`) holds up to 10 entries, including the newest 3 plain commands and any still running. Ordinary shell and hook updates can proceed after a short lock timeout. A resume requires the lock.
 - On the first prompt of a new shell, if the shell that wrote the pane's last entry is gone, rxr treats it as a restart and prints the banner.
-- Once a day, `rxr-core gc` asks Rex which panes still exist. The record of a closed pane is deleted 90 days after rxr first sees it closed. If Rex can't be reached, nothing is deleted.
+- Each new interactive Rex shell holds a lock on a private `.shell-<pid>` file. This identifies the pane even if its last command drops out of history. For shells opened before the upgrade rxr reads the original shell rows.
+- Once a day, `rxr-core gc` asks Rex which panes still exist. The record of a closed pane is deleted 90 days after rxr first sees it closed. Pane history cleanup requires a reachable Rex server. The same daily run removes stale shell markers and expires pending IDs after 90 days, even offline.
 
 What an entry stores: start and last-update time, state, exit status, agent or `cmd`, session ID, shell and agent process IDs, launch directory (and Claude Code's last directory), the command line as typed (up to 300 characters) and a repeat count.
 
-**Privacy.** Records stay on this machine; rxr makes no network requests. The state directory is private (`700`) and each record file is `600`. Commands that start with a space are not recorded, whatever your `HIST_IGNORE_SPACE` setting is, and neither are commands that match `$HISTORY_IGNORE`. A command that looks like it holds a secret is stored as `<program> [hidden]`: only the program name is written to disk. "Looks like" means it contains `token`, `key`, `secret`, `password`, `passwd`, `auth` or `bearer` anywhere, in any case (so `--author` counts), or a run of 20 or more letters and digits outside a UUID or an opencode session ID (an ID counts only on its own, not as part of a longer run of letters and digits). An agent started with a leading space is still recorded by its hook, under its session ID, without the command line (for Codex, only if the pane's shell has recorded some other command before).
+**Privacy.** Records stay on this machine; rxr makes no network requests. The state directory is private (`700`) and each record file is `600`. Commands that start with a space are not recorded, whatever your `HIST_IGNORE_SPACE` setting is, and neither are commands that match `$HISTORY_IGNORE`. A command that looks like it holds a secret is stored as `<program> [hidden]`: only the program name is written to disk. "Looks like" means it contains `token`, `key`, `secret`, `password`, `passwd`, `auth` or `bearer` anywhere, in any case (so `--author` counts), or a run of 20 or more letters and digits outside a UUID or an opencode session ID (an ID counts only on its own, not as part of a longer run of letters and digits). An agent started with a leading space is still recorded by its hook, under its session ID, without the command line.
 
 ## Working with Rex's built-in restore
 

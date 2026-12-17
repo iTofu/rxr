@@ -54,6 +54,22 @@ class Base(unittest.TestCase):
         return self.sb.read_rows(block) if os.path.exists(self.sb.path(block)) else []
 
 
+class AgentContracts(Base):
+    def test_every_registered_agent_round_trips_and_distinguishes_unknown_storage(self):
+        core = self.core
+        self.assertEqual(set(core.AGENTS), {'claude', 'codex', 'agy', 'copilot', 'pi', 'opencode'})
+        for kind, agent in core.AGENTS.items():
+            with self.subTest(kind):
+                sid = OC_A if kind == 'opencode' else SID_A
+                command = ' '.join(core.native_argv(kind, sid))
+                self.assertEqual(core.native_resume(command), (kind, sid))
+                self.assertEqual(core.resume_line(kind, sid), 'rxr resume %s  # %s' % (sid, command))
+                self.assertIs(core.stored(kind, sid), None if kind == 'codex' else False)
+                for value in (True, False, None):
+                    with mock.patch.dict(core.AGENTS, {kind: agent._replace(lookup=lambda sid: value)}):
+                        self.assertIs(core.transcript_exists(kind, sid), value is not False)
+
+
 # ---------------------------------------------------------------- the process tree
 
 class Procs:
@@ -325,8 +341,8 @@ class AgyHook(Base):
         # 'unk' agy's own rows get) the repeat is still nothing new
         c, path = self.core, self.sb.path(BLOCK_A)
         self.sb.write_records([row('777.1', T1, state='run', spid=777, cmd='agy')])
-        self.assertTrue(c._record_start(path, 'agy', SID_B, 80, 777, '/w', '/w'))
-        self.assertFalse(c._record_start(path, 'agy', SID_B, 80, 777, '/w', '/w'))
+        self.assertTrue(c._record_start(path, c.load(path), 'agy', SID_B, 80, 777, '/w', '/w', None))
+        self.assertFalse(c._record_start(path, c.load(path), 'agy', SID_B, 80, 777, '/w', '/w', None))
         rs = self.rows()
         self.assertEqual((len(rs), rs[0][0], rs[0][3], rs[0][5], rs[0][6]), (1, '777.1', 'run', 'agy', SID_B))
 

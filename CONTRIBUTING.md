@@ -80,7 +80,8 @@ rxr recognizes the command name and shows its command line and directory after a
 
 A hook, extension, or plugin reports the session ID so rxr can prefill the agent's resume command. Claude Code, Codex, Antigravity CLI (`agy`), Copilot CLI, Pi, and opencode work this way.
 
-- `src/rxr-core`: update `NAMES`, `NATIVE` (the native resume command), `RESUME_FLAGS`, process detection, hook handling, and `stored()` (checking whether the agent still has the session).
+- Register the agent in `AGENTS` in `src/rxr-core`. Supply its name, native argv, resume flags, a resolver and a session lookup. Add a running detector only for evidence beyond pane history. See the contracts in `src/rxr_agents.py` and preserve the distinction between missing and unknown sessions.
+- Update process detection and hook handling as needed. Keep history updates, locks and launch in the common code.
 - `install.py`: register the hook, extension, or plugin in `configs()`, plus a file under `src/` if the agent needs one.
 - Tests: add coverage in `tests/test_agents.py`, `tests/test_install.py`, and `tests/test_plugins.py` (when adding an extension or plugin), then verify with `tests/test_tmux.py` and a real Rex Server restart.
 - Docs: update the agent tables in both `README.md` and `README.zh-CN.md`.

@@ -1411,6 +1411,9 @@ class CodexPane(Base):
             out = ''
             if cmd[:2] == ['ps', '-A']:
                 out = ''.join(' %d %s\n' % (p, t[1].split()[0]) for p, t in table.items())
+            elif cmd[:3] == ['ps', '-o', 'pid=,tty=,lstart=']:
+                out = ''.join('%d %s Fri Dec 18 10:00:00 2026\n' % (p, table[p][0])
+                              for p in map(int, cmd[4].split(',')) if p in table)
             elif cmd[:3] == ['ps', '-o', 'pid=,tty=,args=']:
                 out = ''.join('%d %s %s\n' % (p, table[p][0], table[p][1])
                               for p in map(int, cmd[4].split(',')) if p in table)
@@ -1438,7 +1441,8 @@ class CodexPane(Base):
                 raise FileNotFoundError('exercise the fallback without an event stream')
             self.assertTrue(kw['start_new_session'])
             # macOS can deny getcwd() in Documents after the hook detaches.
-            with mock.patch.dict(os.environ, kw['env']), mock.patch.object(os, 'getcwd', side_effect=PermissionError):
+            self.assertEqual(kw['cwd'], '/')
+            with mock.patch.dict(os.environ), mock.patch.object(os, 'getcwd', side_effect=PermissionError):
                 core.main(cmd[3:])
 
         self.elapsed = 0
