@@ -4,26 +4,22 @@
 class Rxr < Formula
   desc "Resume the agent sessions of Rex terminal panes after a Rex Server restart"
   homepage "https://github.com/iTofu/rxr"
-  url "https://github.com/iTofu/rxr/archive/refs/tags/v0.2.0.tar.gz"
-  sha256 "901acdaa7bcc05770ec7f859536a50d2d573d70f72b71735829984e73779a55f"
+  url "https://github.com/iTofu/rxr/archive/refs/tags/v0.3.0.tar.gz"
+  sha256 "f51fb7e47b14078ea0d768ca9c37a3a35f2e96beba341357dae1b2d4039acae9"
   license "MIT"
 
-  # rxr needs Python 3.9+ and its standard library only. On macOS that is /usr/bin/python3,
-  # which comes with the Command Line Tools Homebrew itself requires, at a path no upgrade moves.
-  uses_from_macos "python"
+  depends_on "rust" => :build
+
+  deny_network_access!
+
+  def fetch
+    system "cargo", "fetch", *std_cargo_fetch_args
+  end
 
   def install
-    python = if OS.mac?
-      "/usr/bin/python3"
-    else
-      formula_opt_bin("python")/"python3"
-    end
-    libexec.install "install.py", "src"
-    # rxr-core pinned to python; the hooks and the ~/.zshrc line that `rxr setup` writes name
-    # opt_libexec, which stays the same across versions, so upgrades leave them (and Codex's
-    # /hooks approval) as they are
-    system python, "-IB", libexec/"install.py", "build", libexec, opt_libexec, "--python", python
-    # bin.write_exec_script's wrapper, by hand: that one is named after its target (rxr-core)
+    system "cargo", "install", *std_cargo_args(root: buildpath/"stage")
+    # Render the hooks for the stable opt path, even while building in the keg.
+    system buildpath/"stage/bin/rxr-core", "install", "build", libexec, opt_libexec
     (bin/"rxr").write <<~SH
       #!/bin/sh
       exec "#{opt_libexec}/rxr-core" "$@"
