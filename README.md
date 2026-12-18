@@ -14,7 +14,7 @@ Works alongside [Rex's built-in restore](https://www.superlogical.com/rex/docs/f
 brew install iTofu/tap/rxr
 rxr setup   # preview first with: rxr setup --dry-run
 ```
-*Requires **zsh** in Rex panes and `rex` on `PATH`. Tested on macOS, less so on Linux. [Full install](#install) · [Uninstall](#uninstall)*
+*Requires **zsh** in Rex panes and `rex` on `PATH`. [Full install](#install) · [Uninstall](#uninstall)*
 
 ## What it looks like
 
@@ -92,7 +92,7 @@ The command's first word decides, so `npx opencode` counts as a plain command. A
 - zsh as the shell in your Rex panes.
 - `ps` and `lsof` (used to check whether a session is still running).
 - Building from source requires Rust 1.80+ with Cargo, `make` and a C compiler for the bundled SQLite.
-- Tested on macOS. Linux should work but has had less testing.
+- CI covers macOS, Ubuntu and a Debian 13 container. Live Rex Server restart testing runs on macOS.
 - For agent sessions, any of the supported agents. rxr adds a hook to each agent's own config:
 
 | Agent | Config file | Hook events |

@@ -1,12 +1,14 @@
 # Changelog
 
-## 0.4.0 - 2026-12-18
+## 0.3.1 - 2026-12-18
 
 - A shell with `errexit` enabled now finishes loading rxr when the state
   directory already has private permissions.
 - The CLI tests, benchmark driver, demo tools and Homebrew archive check now
   run in Rust. Only the optional benchmark against the historical v0.2.0
   executable requires Python.
+- CI now runs the full test suite and native benchmark workloads on Debian 13
+  in addition to Ubuntu and macOS.
 - **Source install change.** The `install.py` wrapper has been removed.
   Use `make install`, `make dry-run` or `make uninstall`. For other installer
   arguments, use `cargo run --release --locked -- install ...`.

@@ -151,11 +151,16 @@ printf '{"records":[{"owner":{"pid":%s,"name":"codex"},"program":"codex","chosen
 
 #[test]
 fn spawn_failure_leaves_only_private_identity_evidence() {
-    let p = Attempt::new();
+    let mut p = Attempt::new();
+    // This test revokes execute permission. Give it its own binary and keep
+    // the writable descriptor in the copying process, outside the test runner.
+    let private = p.sb.root.join("rxr-core");
+    p.sb.command("/bin/cp").arg(CORE).arg(&private).ok();
+    p.sb.core = private;
     let sb = &p.sb;
     mkdir(sb.pane_lock());
     p.hook(&[("NO_EXEC", sb.core.as_os_str())]);
-    chmod(&sb.core, 0o755);
+    assert_eq!(mode(&sb.core), 0o600);
     let path = p.only_file();
     assert_eq!(mode(&p.dir), 0o700);
     assert_eq!(mode(&path), 0o600);

@@ -47,7 +47,8 @@ jobs:
           rustup override set "$TOOLCHAIN"
 
       # Plugin tests run the TypeScript integrations directly.
-      - uses: actions/setup-node@v7
+      - &node
+        uses: actions/setup-node@v7
         with:
           node-version: lts/*
 
@@ -65,8 +66,33 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: 1
         run: brew install tmux
 
-      - name: Test
+      - &test
+        name: Test
         run: make test
 
-      - name: Check the native benchmark workloads
+      - &measure
+        name: Check the native benchmark workloads
         run: cargo run --release --locked --example measure -- --samples 1 --output "$RUNNER_TEMP/measure.json"
+
+  debian:
+    name: Debian 13 / Rust stable
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: rust:1-slim-trixie
+      # Reap detached Codex matchers and tmux children after their parents exit.
+      options: --init
+    steps:
+      - name: Install Debian test dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          cat /etc/os-release
+          rustc --version
+          apt-get update
+          apt-get install -y --no-install-recommends git make locales procps lsof zsh tmux
+          localedef -i en_US -f UTF-8 en_US.UTF-8
+      - uses: actions/checkout@v7
+      - *node
+      - *test
+      - *measure

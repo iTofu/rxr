@@ -14,7 +14,7 @@ Rex 服务端重启后（Restart Server、服务端更新、崩溃或 Mac 重启
 brew install iTofu/tap/rxr
 rxr setup   # 可先预览改动：rxr setup --dry-run
 ```
-*Rex 窗格里需要用 **zsh**，并且 `rex` 命令要在 `PATH` 里。在 macOS 上测试过，Linux 上测得少。[完整安装](#安装) · [卸载](#卸载)*
+*Rex 窗格里需要用 **zsh**，并且 `rex` 命令要在 `PATH` 里。[完整安装](#安装) · [卸载](#卸载)*
 
 ## 效果
 
@@ -92,7 +92,7 @@ $ rxr resume 3f2a9c1e-…  # claude --resume 3f2a9c1e-…
 - Rex 窗格里的 shell 是 zsh。
 - `ps` 和 `lsof`（用来判断会话是否还在运行）。
 - 从源码安装需要 Rust 1.80+、Cargo、`make` 和 C 编译器（用来编译内置的 SQLite）。
-- 在 macOS 上测试过。Linux 应该也能用，但测得少。
+- CI 覆盖 macOS、Ubuntu 和 Debian 13 容器。真实 Rex Server 重启接回在 macOS 上验收。
 - 要记 agent 会话，得装了下面任意一个 agent。rxr 往各家自己的配置里加 hook：
 
 | Agent | 配置文件 | Hook 事件 |

@@ -202,7 +202,9 @@ impl Sandbox {
         };
         let core = code.join("rxr-core");
         let zsh = code.join("rxr.zsh");
-        fs::copy(CORE, &core).unwrap();
+        // Another test can fork while a copy is open for writing. Linux can
+        // then reject exec with ETXTBSY until that child closes the descriptor.
+        symlink(CORE, &core).unwrap();
         fs::copy(Path::new(REPO).join("src/rxr.zsh"), &zsh).unwrap();
         let sb = Self {
             _temp: temp,

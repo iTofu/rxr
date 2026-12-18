@@ -52,7 +52,9 @@ The CLI tests need `zsh`, `ps`, `lsof` and the `en_US.UTF-8` locale. Each test r
 
 Install both tmux and Node.js for full coverage. Set `CI=true` to fail if either tool is unavailable. Locally those cases print a skip message with `--nocapture` and return early when a tool is missing.
 
-CI runs the test suite and the native benchmark workloads on macOS and Ubuntu with stable Rust and on Ubuntu 24.04 with Rust 1.80.0. The [benchmark instructions](docs/benchmarks/2026-12-18-rust.md#reproduction) also cover the optional comparison with the historical Python executable.
+CI runs the test suite and the native benchmark workloads in four parallel jobs. macOS, Ubuntu and a Debian 13 (trixie) container use stable Rust. Ubuntu 24.04 checks the minimum supported Rust version, 1.80.0. The Debian job uses the host's Linux kernel and Debian's shell, process tools, locales and tmux.
+
+The [benchmark instructions](docs/benchmarks/2026-12-18-rust.md#reproduction) also cover the optional comparison with the historical Python executable.
 
 ### Trying changes on your machine
 
