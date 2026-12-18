@@ -47,7 +47,7 @@ _rxr_mkdir() {
   _rxr_mkdir || return
   local -a wide=( $_rxr_dir(N^f-077) )             # readable by group / others: make it private
   (( $#wide )) && zf_chmod 700 $_rxr_dir 2>/dev/null
-}
+} || :  # a private directory already needs no change, even under errexit
 
 # History can lose this shell's last row. Publish its block once, independently of history.
 () {

@@ -91,7 +91,7 @@ $ rxr resume 3f2a9c1e-…  # claude --resume 3f2a9c1e-…
 - [Rex](https://www.superlogical.com/rex/docs/installation)，并且 `rex` 命令在 `PATH` 里。rxr 用它显示 `rxr -a` 里的窗格名称，以及每天清理已关闭窗格的记录。
 - Rex 窗格里的 shell 是 zsh。
 - `ps` 和 `lsof`（用来判断会话是否还在运行）。
-- 从源码安装需要 Rust 1.80+、Cargo、`make` 和 C 编译器（用来编译内置的 SQLite）。只有黑盒测试需要 Python。
+- 从源码安装需要 Rust 1.80+、Cargo、`make` 和 C 编译器（用来编译内置的 SQLite）。
 - 在 macOS 上测试过。Linux 应该也能用，但测得少。
 - 要记 agent 会话，得装了下面任意一个 agent。rxr 往各家自己的配置里加 hook：
 
@@ -137,7 +137,7 @@ Homebrew 把运行文件放在 `$(brew --prefix)/opt/rxr/libexec/` 下。`rxr se
 
 ### 从源码安装
 
-v0.3.0 把核心和安装器编译成同一个 Rust 原生可执行文件 `rxr-core`。它内置 SQLite，用来以只读方式检查 opencode 会话。
+核心和安装器编译成同一个 Rust 原生可执行文件 `rxr-core`。它内置 SQLite，用来以只读方式检查 opencode 会话。
 
 ```sh
 git clone https://github.com/iTofu/rxr
@@ -171,7 +171,7 @@ Codex 的 hook 命令未变时，原有授权继续有效。
 git pull && make install
 ```
 
-`make install` 可以直接覆盖从源码安装的旧版，包括 Python 版。安装器会在原路径替换 `rxr-core`，清理旧的 Python 模块。窗格历史、待确认的 Codex 会话记录、设置和备份都保留在原处。
+`make install` 可以直接覆盖从源码安装的旧版，包括 Python 版。原来调用 `python3 install.py` 的脚本，请按用途改为 `make install`、`make dry-run` 或 `make uninstall`。安装器会在原路径替换 `rxr-core`，清理旧的 Python 模块。窗格历史、待确认的 Codex 会话记录、设置和备份都保留在原处。
 
 升级后，在 Rex 窗格中新开一个 shell 来加载新版 zsh hook。已打开的 shell 下次调用时就会用到新版 `rxr-core`。重启 Pi 和 opencode 后，各自的新版插件生效。
 
@@ -262,7 +262,7 @@ make uninstall
 
 ## 参与贡献
 
-`make test` 会用 `cargo test --release --locked` 跑 Rust 单元测试，再用 Python 3.9+ 跑黑盒测试。重启测试用 `tmux`，插件测试用 Node.js。
+`make test` 通过 `cargo test --release --locked` 运行 Rust 单元测试和黑盒测试。重启测试用 `tmux`，插件测试用 Node.js。
 
 欢迎反馈 bug、提交修复，或为更多 agent CLI 添加支持，详见 [CONTRIBUTING.md](CONTRIBUTING.md)（英文）。
 

@@ -1,5 +1,3 @@
-PYTHON ?= python3
-export PYTHONDONTWRITEBYTECODE := 1
 CORE := target/release/rxr-core
 
 .PHONY: build test check install uninstall dry-run clean
@@ -9,7 +7,6 @@ build:
 
 test: check
 	cargo test --release --locked
-	$(PYTHON) -B tests/run.py
 
 check: build
 	zsh -n src/rxr.zsh

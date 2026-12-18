@@ -1,0 +1,22 @@
+setopt interactivecomments
+setopt no_hup   # a simulated restart hangs up the shell; no "jobs SIGHUPed" warning in frame
+HISTFILE=$HOME/.zsh_history HISTSIZE=200 SAVEHIST=200
+eval "$(starship init zsh)"   # the demo HOME's config: preset gruvbox-rainbow, prompt ends in ❯
+source $DEMO_RXR_ZSH
+if [[ -n $DEMO_SHOW_CURSOR ]]; then   # the restored pane: the title card hid the cursor
+  _demo_cursor() {   # once, right after rxr's banner and with no delay, as the prompt is drawn
+    precmd_functions=(${precmd_functions:#_demo_cursor})
+    print -rn -- $'\e[?25h'
+  }
+  precmd_functions+=(_demo_cursor)
+  unset DEMO_SHOW_CURSOR
+fi
+_demo_clock() { print -rP -- '%D{%H:%M:%S}' >> $DEMO_PROMPT_LOG }   # render.sh checks: all 09:41
+precmd_functions+=(_demo_clock)
+_demo_gap() { print }   # a blank line before each prompt, but not when Ctrl-L redraws it
+precmd_functions+=(_demo_gap)
+# Syntax highlighting as in a typical interactive zsh: zsh-syntax-highlighting from where it is
+# installed (render.sh finds it), sourced last so it wraps every widget, with its default styles,
+# as in Rex: commands green, arguments plain, `# ...` comments (rxr's prefilled native command)
+# black + bold, which Rex and VHS both draw in bright black, the theme's gray.
+[[ -r $DEMO_ZSH_HIGHLIGHT ]] && source $DEMO_ZSH_HIGHLIGHT

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.0 - 2026-12-18
+
+- A shell with `errexit` enabled now finishes loading rxr when the state
+  directory already has private permissions.
+- The CLI tests, benchmark driver, demo tools and Homebrew archive check now
+  run in Rust. Only the optional benchmark against the historical v0.2.0
+  executable requires Python.
+- **Source install change.** The `install.py` wrapper has been removed.
+  Use `make install`, `make dry-run` or `make uninstall`. For other installer
+  arguments, use `cargo run --release --locked -- install ...`.
+- To upgrade from a checkout, run `make install`. For Homebrew, run
+  `brew upgrade rxr` and `rxr setup`. Open a new shell to load the updated
+  zsh integration.
+
 ## 0.3.0 - 2026-12-18
 
 - The core and installer now ship as a native Rust executable. Source builds

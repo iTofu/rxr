@@ -2,18 +2,19 @@
 
 `rxr.gif` at the top of the README is rendered from this directory. It shows one pane: an agent is working, the Rex server restarts (simulated), the new shell shows what was running and fills in the resume command, Enter brings the session back, and plain `rxr` lists the pane's history. It loops.
 
-Everything in frame is fake data produced by the real `src/rxr.zsh` and `target/release/rxr-core` of this checkout, not an installed rxr. The agents are labelled stand-ins (`demo.py`), `rex` is a stub, and every shell runs under `env -i` with HOME and the XDG dirs inside the work dir, so your own shell config, agents and Rex are never touched.
+Everything in frame is fake data produced by the real `src/rxr.zsh` and `target/release/rxr-core` of this checkout, not an installed rxr. The agents are labelled stand-ins (`agent.zsh`), `rex` is a stub, and every shell runs under `env -i` with HOME and the XDG dirs inside the work dir, so your own shell config, agents and Rex are never touched.
 
 | File | What it does |
 | --- | --- |
 | `render.sh` | Checks the prerequisites, runs vhs on the tape, checks the clock, adds the keycap |
 | `rxr.tape` | The [VHS](https://github.com/charmbracelet/vhs) script: window, theme (Rex's `merino-dark`), pacing |
-| `demo.py` | The fake world: HOME, agent stand-ins, a `rex` stub, background panes, the simulated restart |
-| `keycap.py` | Draws the Enter keycap over the frame where Enter is pressed |
+| `demo.rs` | Creates the demo environment, runs the `rex` stub and drives the simulated restart |
+| `agent.zsh`, `tool.zsh`, `zshrc` | Shell fixtures for the demo agents, commands and prompt |
+| `keycap.rs` | Draws the Enter keycap over the frame where Enter is pressed |
 
 ## Prerequisites
 
-The render script calls `make build` using the [source build tools](../../CONTRIBUTING.md).
+The render script runs `make build` and `cargo build --release --locked --example demo` using the [source build tools](../../CONTRIBUTING.md).
 
 macOS with Homebrew:
 
@@ -23,7 +24,7 @@ brew install --cask font-maple-mono-nf-cn
 brew install webp   # optional: the .webp copy
 ```
 
-- vhs 0.12 or later; it brings ttyd and ffmpeg, which `keycap.py` also uses.
+- vhs 0.12 or later; it brings ttyd and ffmpeg, which `keycap.rs` also uses.
 - starship 1.27 or later. The prompt is its built-in `gruvbox-rainbow` preset, generated into the demo HOME; your own `starship.toml` is not read.
 - The font "Maple Mono NF CN". Without it the browser vhs drives falls back to another font and the columns no longer line up, so `render.sh` stops.
 - zsh-syntax-highlighting: an existing copy is used (oh-my-zsh custom or bundled plugin, or Homebrew). Only its script is read.

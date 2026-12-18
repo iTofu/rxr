@@ -91,7 +91,7 @@ The command's first word decides, so `npx opencode` counts as a plain command. A
 - [Rex](https://www.superlogical.com/rex/docs/installation), with the `rex` CLI on `PATH`. rxr uses it for pane names in `rxr -a` and for the daily cleanup of closed panes.
 - zsh as the shell in your Rex panes.
 - `ps` and `lsof` (used to check whether a session is still running).
-- Building from source requires Rust 1.80+ with Cargo, `make` and a C compiler for the bundled SQLite. Only the black-box tests need Python.
+- Building from source requires Rust 1.80+ with Cargo, `make` and a C compiler for the bundled SQLite.
 - Tested on macOS. Linux should work but has had less testing.
 - For agent sessions, any of the supported agents. rxr adds a hook to each agent's own config:
 
@@ -137,7 +137,7 @@ Homebrew keeps the runtime files under `$(brew --prefix)/opt/rxr/libexec/`. `rxr
 
 ### From a clone
 
-In v0.3.0, the core and installer share one native Rust executable, `rxr-core`. It includes SQLite for read-only checks of opencode sessions.
+The core and installer share one native Rust executable, `rxr-core`. It includes SQLite for read-only checks of opencode sessions.
 
 ```sh
 git clone https://github.com/iTofu/rxr
@@ -171,7 +171,7 @@ For a source install, run these commands in your clone.
 git pull && make install
 ```
 
-`make install` upgrades a source install in place, even from the Python version. It replaces `rxr-core` at the same path and removes the old Python modules. Your pane history, pending Codex records, settings and backups stay where they are.
+`make install` upgrades a source install in place, including the Python version. If your scripts call `python3 install.py`, switch to `make install`, `make dry-run` or `make uninstall`. It replaces `rxr-core` at the same path and removes the old Python modules. Your pane history, pending Codex records, settings and backups stay where they are.
 
 Open a new shell in Rex to load the updated zsh hooks. Existing shells pick up the new `rxr-core` on the next call. Restart Pi and opencode to load their updated plugins.
 
@@ -262,7 +262,7 @@ To preview removal, run `make build` followed by `target/release/rxr-core instal
 
 ## Contributing
 
-`make test` runs the Rust unit tests with `cargo test --release --locked` and the black-box tests with Python 3.9+. The restart tests use `tmux` and the plugin tests use Node.js.
+`make test` runs the Rust unit and black-box tests with `cargo test --release --locked`. The restart tests use `tmux` and the plugin tests use Node.js.
 
 Bug reports, fixes, and support for more agent CLIs are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 

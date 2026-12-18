@@ -15,7 +15,7 @@
 #                   already have is used, from oh-my-zsh's custom or bundled plugins or
 #                   Homebrew; only its script is read)   brew install zsh-syntax-highlighting
 #   gif2webp, for the .webp copy (skipped with a note if missing)   brew install webp
-# After vhs, keycap.py draws the Enter keycap into the .gif and .mp4 (see its docstring).
+# After vhs, keycap.rs draws the Enter keycap into the .gif and .mp4.
 set -eu
 [ $# -eq 0 ] || { echo 'usage: render.sh  (output dir: RXR_DEMO_DIR, default a new /tmp/rxr-demo.XXXXXX)' >&2; exit 2; }
 case ${RXR_DEMO_DIR:-} in ''|/*) ;; *) RXR_DEMO_DIR=$PWD/$RXR_DEMO_DIR ;; esac   # before the cd
@@ -45,6 +45,8 @@ for f in "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/zsh-syntax-highlighting
 done
 [ -n "$ZSH_HIGHLIGHT" ] || { echo 'render.sh: zsh-syntax-highlighting not found (brew install zsh-syntax-highlighting)' >&2; exit 1; }
 make build
+cargo build --release --locked --example demo
+DEMO=$PWD/target/release/examples/demo
 R=${RXR_DEMO_DIR:-$(mktemp -d /tmp/rxr-demo.XXXXXX)}
 DEMO_ROOT=$R/root
 OUT=$R/out/rxr
@@ -57,17 +59,16 @@ sed -e "s|@OUT@|$OUT|g" -e "s|@SHOTS@|$R/frames|g" docs/demo/rxr.tape > "$TAPE"
 # demo's processes; this machine's clock and zone are untouched) chosen so that local time reads
 # 09:41:00 now, the keynote time. The take, init and seed included, lasts well under a minute,
 # so every time in frame reads 09:41 and the first and last frames match (the loop seam).
-DEMO_TZ=$(/usr/bin/python3 -IBc 'import time; o = (9 * 3600 + 41 * 60 - int(time.time())) % 86400
-print("DEMO-%02d:%02d:%02d" % (o // 3600, o // 60 % 60, o % 60))')
-cleanup() { /usr/bin/python3 -IB docs/demo/demo.py reap "$DEMO_ROOT/world" 2>/dev/null || :; }
+DEMO_TZ=$("$DEMO" clock)
+cleanup() { "$DEMO" reap "$DEMO_ROOT/world" 2>/dev/null || :; }
 trap cleanup EXIT
 env -i PATH="$(dirname "$(command -v vhs)"):/usr/bin:/bin:/usr/sbin:/sbin" \
   HOME="$DEMO_ROOT/vhs-home" ZDOTDIR="$DEMO_ROOT/vhs-zdot" TERM=xterm-256color LANG=en_US.UTF-8 TZ="$DEMO_TZ" \
-  DEMO_ROOT="$DEMO_ROOT" DEMO_STARSHIP="$STARSHIP" DEMO_ZSH_HIGHLIGHT="$ZSH_HIGHLIGHT" vhs "$TAPE"
+  DEMO_ROOT="$DEMO_ROOT" DEMO="$DEMO" DEMO_STARSHIP="$STARSHIP" DEMO_ZSH_HIGHLIGHT="$ZSH_HIGHLIGHT" vhs "$TAPE"
 # Every prompt of the take (the shells log when each is drawn) must have read 09:41.
 LOG=$DEMO_ROOT/world/run/prompts.log
 [ -s "$LOG" ] && ! grep -qv '^09:41:' "$LOG" || { echo "render.sh: a prompt was drawn outside 09:41 (see $LOG); render again" >&2; exit 1; }
-/usr/bin/python3 -IB docs/demo/keycap.py "$OUT"
+"$DEMO" keycap "$OUT"
 if command -v gif2webp >/dev/null; then
   gif2webp -quiet -m 6 -min_size "$OUT.gif" -o "$OUT.webp"
 else

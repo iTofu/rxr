@@ -1,6 +1,6 @@
 # rxr README demo (docs/demo/rxr.gif). Rendered by render.sh, which fills in @OUT@ / @SHOTS@ and strips the environment (no REX_BLOCK, no rc files, fake HOME).
 # Everything in frame is fake data produced by the real src/rxr.zsh and target/release/rxr-core;
-# see demo.py for the isolation rules.
+# see demo.rs for the isolation rules.
 
 Output "@OUT@.gif"
 Output "@OUT@.mp4"
@@ -36,25 +36,25 @@ Set CursorBlink false
 # Pacing, as a director would cut it (seconds are approximate):
 #   setup  ~6.5 s  an agent is busy in this pane, paced for a first-time viewer: the prompt,
 #                  `claude` typed at a readable speed, then the stand-in's first lines, filler,
-#                  quickly (~0.3 s in, ~0.35 s apart; demo.py's stand-in sets these), and the
+#                  quickly (~0.3 s in, ~0.35 s apart; demo.rs's stand-in sets these), and the
 #                  last one, "Working… Ns" ticking, held ~3.2 s (--restart-after below): the
 #                  state the restart cuts away from, so it has to register
 #   turn   ~5.5 s  the pane goes dark for a beat (the cut), a title card says the Rex server
 #                  restarts (simulated) and holds ~4 s, a shorter dark beat, the new shell
-#                  (demo.py's title_card sets these)
+#                  (demo.rs's title_card sets these)
 #   hero   ~5 s    rxr's banner and, in the same moment, the prompt with `rxr resume …` already
 #                  filled in (as in a real restore); nothing moves: the longest still in the film,
-#                  longer than the title card (keycap.py relies on that)
+#                  longer than the title card (keycap.rs relies on that)
 #   Enter          one keystroke
 #   payoff ~3 s    the agent is back where it was; hold
 #   epilogue ~7.5 s plain `rxr`: this pane's list, the agents footer, `rxr resume …` filled in
-#                  again; hold (shorter than the hero, keycap.py relies on that); Ctrl-C clears
+#                  again; hold (shorter than the hero, keycap.rs relies on that); Ctrl-C clears
 #                  the line, Ctrl-L the screen: back to the opening frame, so the loop seam is
 #                  a non-event
 
 # ---- off camera: build the fake world, record two background panes, become pane 1
 Hide
-Type@2ms "/usr/bin/python3 -IB docs/demo/demo.py init $DEMO_ROOT/world && /usr/bin/python3 -IB docs/demo/demo.py seed $DEMO_ROOT/world && clear && exec /usr/bin/python3 -IB docs/demo/demo.py pane $DEMO_ROOT/world webapp --restart-after 4.6"
+Type@2ms "$DEMO init $DEMO_ROOT/world && $DEMO seed $DEMO_ROOT/world && clear && exec $DEMO pane $DEMO_ROOT/world webapp --restart-after 4.6"
 Enter
 Wait+Screen@90s /❯/
 Sleep 300ms
@@ -85,7 +85,7 @@ Sleep 2.5s
 Screenshot "@SHOTS@/04-hero.png"
 Sleep 2.6s
 
-# ---- 4. one keystroke (keycap.py later draws an Enter keycap here: in ~0.3 s before, pressed on
+# ---- 4. one keystroke (keycap.rs later draws an Enter keycap here: in ~0.3 s before, pressed on
 #         the first payoff frame, gone before the green line)
 Enter
 
