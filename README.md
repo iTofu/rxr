@@ -90,7 +90,7 @@ The command's first word decides, so `npx opencode` counts as a plain command. A
 
 - [Rex](https://www.superlogical.com/rex/docs/installation), with the `rex` CLI on `PATH`. rxr uses it for pane names in `rxr -a` and for the daily cleanup of closed panes.
 - zsh as the shell in your Rex panes.
-- `ps` and `lsof` (used to check whether a session is still running).
+- On Linux, `ps` and `lsof` (used to check whether a session is still running). On macOS rxr asks the system directly.
 - Building from source requires Rust 1.80+ with Cargo, `make` and a C compiler for the bundled SQLite.
 - CI covers macOS, Ubuntu and a Debian 13 container. Live Rex Server restart testing runs on macOS.
 - For agent sessions, any of the supported agents. rxr adds a hook to each agent's own config:
@@ -98,7 +98,7 @@ The command's first word decides, so `npx opencode` counts as a plain command. A
 | Agent | Config file | Hook events |
 | --- | --- | --- |
 | [Claude Code](https://claude.com/product/claude-code) | `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR/settings.json` when set) | `SessionStart`, `SessionEnd` |
-| [Codex](https://github.com/openai/codex) | `~/.codex/hooks.json` | `SessionStart`, `SessionEnd` |
+| [Codex](https://github.com/openai/codex) | `~/.codex/hooks.json` (`$CODEX_HOME/hooks.json` when set) | `SessionStart`, `SessionEnd` |
 | [Antigravity CLI](https://antigravity.google/cli) | `~/.gemini/config/hooks.json` | `SessionStart`, `PreInvocation` |
 | [Copilot CLI](https://github.com/github/copilot-cli) | `~/.copilot/hooks/rxr.json` (under `$COPILOT_HOME` when set), a hook file of rxr's own | `SessionStart`, `SessionEnd` |
 | [Pi](https://github.com/earendil-works/pi) | `~/.pi/agent/extensions/rxr.ts` (under `$PI_CODING_AGENT_DIR` when set), an extension of rxr's own | `session_start`, `session_shutdown` |
@@ -220,7 +220,7 @@ A key the file does not set, or sets to a value rxr doesn't know, has its defaul
 - `rxr.zsh` adds a zsh `preexec` and `precmd` hook. Before a command runs, it is written to the pane's record as running; when the prompt comes back, its exit status is filled in.
 - Agent hooks call `rxr-core hook <agent> <start|end>` to record the session ID, process and launch directory for interactive sessions. Sub-agents and batch jobs are skipped. The core logs hook exceptions in `.hook-log` with the time and error type. Pi and opencode stop a hook process after 3 seconds and wait for it to exit before sending the next report.
 - Rex's `REX_BLOCK` identifies the pane. Its record in `~/.local/state/rxr/<pane id>` (`$XDG_STATE_HOME/rxr`) holds up to 10 entries, including the newest 3 plain commands and any still running. Ordinary shell and hook updates can proceed after a short lock timeout. A resume requires the lock.
-- On the first prompt of a new shell, if the shell that wrote the pane's last entry is gone, rxr treats it as a restart and prints the banner.
+- On the first prompt of a new shell, if the shell that wrote the pane's last entry is gone, rxr treats it as a restart and prints the banner. After a reboot, another process can have that shell's PID, so rxr also compares its start time with the entry.
 - Each new interactive Rex shell holds a lock on a private `.shell-<pid>` file. This identifies the pane even if its last command drops out of history. For shells opened before the upgrade rxr reads the original shell rows.
 - Once a day, `rxr-core gc` asks Rex which panes still exist. The record of a closed pane is deleted 90 days after rxr first sees it closed. Pane history cleanup requires a reachable Rex server. The same daily run removes stale shell markers and expires pending IDs after 90 days, even offline.
 
@@ -254,7 +254,7 @@ make uninstall
 To preview removal, run `make build` followed by `target/release/rxr-core install uninstall --dry-run`.
 
 - `make uninstall` removes the three runtime files, the `~/.zshrc` line, rxr's own hook handlers and opencode `plugin` entry, and rxr's own files (Copilot CLI's `hooks/rxr.json`, Pi's `extensions/rxr.ts`, opencode's `plugins/rxr/tui.ts`). A config file or directory the installer created and that is now empty is deleted.
-- Uninstall checks the current directories and those saved in the install manifest for Claude Code, zsh, Copilot CLI, Pi and opencode. After changing `CLAUDE_CONFIG_DIR` or `ZDOTDIR`, rerun `rxr setup` or `make install` in the new environment. For installs before 0.1.2, rxr can recover an old Claude or zsh directory from the manifest only if it created `settings.json` or `.zshrc` there. Check pre-existing files in unrecorded directories for leftover rxr entries.
+- Uninstall checks the current directories and those saved in the install manifest for Claude Code, Codex, zsh, Copilot CLI, Pi and opencode. After changing `CLAUDE_CONFIG_DIR` or `ZDOTDIR`, rerun `rxr setup` or `make install` in the new environment. For installs before 0.1.2, rxr can recover an old Claude or zsh directory from the manifest only if it created `settings.json` or `.zshrc` there. Check pre-existing files in unrecorded directories for leftover rxr entries.
 - An unreadable or invalid install manifest stops setup, installation and removal until repaired. Uninstall leaves files owned by others in place and reports them. It preserves a pre-existing opencode `plugin` list even if it ends up empty.
 - If a config file can't be cleaned (for example, it is not valid JSON), uninstall names it, keeps the copied files and exits with an error. Remove rxr's entries from it yourself and run uninstall again.
 - Your records and config backups stay in `~/.local/state/rxr/`, and uninstall prints where they are; delete that directory yourself if you want them gone.

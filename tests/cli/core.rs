@@ -1380,7 +1380,7 @@ fn extra_spaces_in_resume_still_claim_the_session() {
         row!("h100.1", T1, kind = "pi", sid = A),
         row!(
             format!("{}.2", pid),
-            T2,
+            now(),
             state = "run",
             spid = pid,
             cmd = format!("rxr  resume {}", A)
@@ -1619,7 +1619,7 @@ fn refuses_a_running_session() {
     );
     sb.records(&[row!(
         format!("h{}.1", p.pid()),
-        T1,
+        now(),
         kind = "claude",
         sid = A,
         state = "run",
@@ -1629,6 +1629,85 @@ fn refuses_a_running_session() {
     contains(&r.err, "It is running in: pane aaaaaaaa");
     refused(r);
     contains(&sb.core(&["ui"]).ok().err, "running");
+}
+
+#[test]
+fn a_pid_reused_after_a_reboot_is_not_the_old_shell_or_agent() {
+    let sb = Sandbox::new();
+    sb.transcript(A);
+    // Both processes started long after the rows were written.
+    let shell = sb.command("/bin/sleep").arg("60").start();
+    let agent = sb.stand_in("claude");
+    let session = row!(
+        format!("{}.1", shell.pid()),
+        T1,
+        kind = "claude",
+        sid = A,
+        state = "run",
+        code = "-",
+        spid = shell.pid(),
+        apid = agent.pid()
+    );
+    sb.records(&[session]);
+    let boot = sb.core(&["boot"]).ok();
+    contains(&boot.err, "interrupted by restart");
+    contains(&boot.out, &format!("Z\trxr resume {A}"));
+    contains(&sb.core(&["ui"]).ok().err, "interrupted");
+    sb.core(&["resume", A]).env("REX_BLOCK", BLOCK_B).ok();
+    // The same holds for a resume that was typed but never reported.
+    sb.records(&[row!(
+        format!("{}.1", shell.pid()),
+        T1,
+        state = "run",
+        code = "-",
+        spid = shell.pid(),
+        cmd = format!("claude --resume {A}")
+    )]);
+    sb.core(&["resume", A]).env("REX_BLOCK", BLOCK_B).ok();
+}
+
+#[test]
+fn boot_is_quiet_while_the_last_shell_lives() {
+    let sb = Sandbox::new();
+    sb.transcript(A);
+    let shell = sb.command("/bin/sleep").arg("60").start();
+    let rows = [row!(
+        format!("{}.1", shell.pid()),
+        now(),
+        kind = "claude",
+        sid = A,
+        state = "run",
+        code = "-",
+        spid = shell.pid(),
+        n = 1
+    )];
+    sb.records(&rows);
+    let before = sb.history();
+    // A nested shell leaves the running entry alone.
+    sb.core(&["boot"]).env("RXR_SPID", "777").run().quiet();
+    assert_eq!(sb.history(), before);
+    // After exec the same PID is a new shell, and the entry is over.
+    sb.core(&["boot"])
+        .env("RXR_SPID", shell.pid().to_string())
+        .run()
+        .quiet();
+    assert_eq!(sb.rows()[0][3..5], ["exit", "-"]);
+}
+
+#[test]
+fn reads_every_one_of_many_panes() {
+    let sb = Sandbox::new();
+    for i in 0..700 {
+        let sid = format!("{i:08}-0000-4000-8000-000000000001");
+        let row = row!("h4000000.1", T1 + i, kind = "claude", sid = sid);
+        sb.pane(&format!("block:many-{i}"), &[row]);
+    }
+    let list = sb.core(&["ui", "-a"]).ok().err;
+    assert_eq!(lines(&list).len(), 700);
+    for i in [0, 63, 64, 350, 699] {
+        contains(&list, &format!("session {i:08} "));
+        sb.core(&["resume", &format!("{i:08}")]).ok();
+    }
 }
 
 #[test]

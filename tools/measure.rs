@@ -173,6 +173,8 @@ esac"#
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("REX_BLOCK", BLOCK)
             .env("RXR_SPID", "4000000")
+            // Use the stand-ins for ps and lsof on macOS too.
+            .env("RXR_PROCESS_TOOLS", "1")
             .env("TMPDIR", &root)
             .env("LANG", "en_US.UTF-8")
             .env("TZ", "UTC")

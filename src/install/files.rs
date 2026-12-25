@@ -1,6 +1,6 @@
 //! File ownership, backups, and publication of the runtime.
 use super::{say, tilde, Action, Installer};
-use crate::storage::{atomic, ensure_dir, now, state_dir};
+use crate::storage::{atomic, ensure_dir, home, now, state_dir};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -147,6 +147,10 @@ impl Manifest {
                     .filter(|path| path.ends_with(name))
                     .filter_map(|path| path.parent().map(Path::to_owned)),
             );
+        }
+        if agent == "codex" {
+            // Until 0.3.1 the hooks went here whatever CODEX_HOME said, unrecorded.
+            dirs.insert(home().join(".codex"));
         }
         dirs.remove(&current);
         std::iter::once(current).chain(dirs).collect()

@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- On macOS, sessions of agents that run in a sandbox are now recorded. macOS
+  refuses to start `ps` there, so rxr could not tell which pane they were in.
+  rxr now asks the kernel and no longer runs `ps` or `lsof` on macOS.
+- After a reboot, a pane still gets its banner and prefilled command when another
+  process has taken the old shell's PID. A reused PID also no longer makes
+  `rxr resume` report the session as already running.
+- The prompt no longer stalls for a full second when an agent's hook is updating
+  the pane's record at that moment (zsh 5.9 and later).
+- `rxr`, `rxr resume`, the restart banner and the agent hooks respond faster,
+  most of all with a long history. On a busy Mac with records of 1,800 panes,
+  the Codex hook went from about 325 ms to 13 ms, and the check before
+  `codex resume` from about 140 ms to 50 ms.
+- Codex sessions and hooks under `$CODEX_HOME` are supported.
+
+After `brew upgrade rxr`, run `rxr setup`. For a source install, run
+`make install`. Open a new shell to load the updated zsh integration.
+
 ## 0.3.1 - 2026-12-18
 
 - A shell with `errexit` enabled now finishes loading rxr when the state

@@ -31,7 +31,7 @@ target/release/rxr-core -V
 | `main.rs` | Dispatches the `rxr-core` commands. |
 | `rxr.zsh` | Records shell commands and exit status, prefills the prompt and runs the resume command on Enter. |
 | `storage.rs`, `owners.rs` | Read and write pane history, manage pane and session locks, and identify live shells by their markers. |
-| `agents.rs`, `process.rs` | Define agent commands, look up saved sessions and identify running processes. |
+| `agents.rs`, `process.rs`, `process/` | Define agent commands, look up saved sessions and identify running processes: through the kernel on macOS (`process/darwin.rs`), with `ps` and `lsof` elsewhere. |
 | `hooks.rs`, `hooks/`, `pending.rs` | Handle agent reports, match Codex sessions to Rex panes and save pending matches for retry. |
 | `resume.rs`, `resume/` | Resolve IDs, check for a live session and hand the native command to zsh. |
 | `ui.rs`, `ui/` | Show the restart banner, history and help, manage settings and clean up old records. |
@@ -48,7 +48,7 @@ make test
 
 `make test` builds the release binary, checks `src/rxr.zsh` with `zsh -n` and runs `cargo test --release --locked`. Cargo supplies the path to the executable under test. For one group, run `cargo test --release --locked --test cli -- pending::`.
 
-The CLI tests need `zsh`, `ps`, `lsof` and the `en_US.UTF-8` locale. Each test runs with a private HOME, XDG directories and a stub Rex CLI. The restart test uses a separate `tmux` server on a private socket. Plugin tests run the TypeScript files with Node.js 22.18+ on the 22.x line or 23.6 and later.
+The CLI tests need `zsh`, `ps`, `lsof` and the `en_US.UTF-8` locale. Each test runs with a private HOME, XDG directories and a stub Rex CLI. A test that puts a stand-in `ps` or `lsof` on `PATH` also gets `RXR_PROCESS_TOOLS=1`, which makes macOS use them instead of the kernel. The restart test uses a separate `tmux` server on a private socket. Plugin tests run the TypeScript files with Node.js 22.18+ on the 22.x line or 23.6 and later.
 
 Install both tmux and Node.js for full coverage. Set `CI=true` to fail if either tool is unavailable. Locally those cases print a skip message with `--nocapture` and return early when a tool is missing.
 

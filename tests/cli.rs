@@ -284,6 +284,13 @@ impl Sandbox {
             .env("LANG", "en_US.UTF-8")
             .env("NO_COLOR", "1")
             .env("REX_BLOCK", BLOCK_A);
+        if ["ps", "lsof"]
+            .iter()
+            .any(|tool| self.bin.join(tool).exists())
+        {
+            // macOS asks the kernel instead unless told to run these.
+            cmd.env("RXR_PROCESS_TOOLS", "1");
+        }
         if self.xdg {
             cmd.env("XDG_STATE_HOME", self.state.parent().unwrap())
                 .env("XDG_DATA_HOME", self.data.parent().unwrap())

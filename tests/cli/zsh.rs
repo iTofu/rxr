@@ -1023,3 +1023,28 @@ print -r -- "langinfo=${+langinfo} ctl=${#_rxr_ctl}"
         "langinfo=0 ctl=4\nHOOKS=[_rxr_precmd|_rxr_preexec]\n"
     );
 }
+
+#[test]
+fn a_briefly_held_lock_does_not_cost_the_prompt_a_second() {
+    let sb = Sandbox::new();
+    // zsh before 5.9 can only retry once a second.
+    let version = sb.shell("print -r -- $ZSH_VERSION").ok().out;
+    if version.starts_with("5.8") {
+        return;
+    }
+    sb.records(&[row!("h5.1", T1)]);
+    let guard = lock(sb.pane_lock(), None);
+    let mut child = sb
+        .shell(
+            r#"zmodload zsh/mathfunc; source "$RXR_ZSH"; print ready; start=$EPOCHREALTIME; _rxr_lock
+print -r -- "held=${+_rxr_lockfd}${_rxr_lockfd:+yes} ms=$(( int((EPOCHREALTIME - start) * 1000) ))""#,
+        )
+        .start();
+    assert_eq!(child.line(), "ready\n");
+    sleep(Duration::from_millis(100));
+    drop(guard);
+    let out = child.finish().check(0).out;
+    contains(&out, "held=1yes");
+    let ms: u64 = out.trim().rsplit('=').next().unwrap().parse().unwrap();
+    assert!(ms < 700, "waited {ms} ms");
+}

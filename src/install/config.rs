@@ -1,7 +1,7 @@
 //! Shell startup line, shared JSON configs, and rxr-owned agent files.
 use super::files::read_text;
 use super::{say, t, tilde, Action, Installer};
-use crate::agents::{agy_dir, claude_dir};
+use crate::agents::{agy_dir, claude_dir, codex_home};
 use crate::process;
 use crate::storage::{atomic, home, xdg};
 use serde_json::{json, Map, Value};
@@ -408,9 +408,10 @@ impl Installer {
 
     /// Returns whether the Codex hooks need the user's approval.
     pub(super) fn configs(&mut self) -> bool {
-        let codex_changed = self.target(Target::Codex, &home().join(".codex"));
-        self.target(Target::Agy, &agy_dir());
+        let mut codex_changed = false;
         for (target, current) in [
+            (Target::Codex, codex_home()),
+            (Target::Agy, agy_dir()),
             (Target::Claude, claude_dir()),
             (Target::Copilot, xdg("COPILOT_HOME", ".copilot")),
             (Target::Pi, pi_dir()),
@@ -420,7 +421,8 @@ impl Installer {
                 .manifest
                 .targets(target.agent(), current, self.removing)
             {
-                self.target(target, &dir);
+                let changed = self.target(target, &dir);
+                codex_changed |= changed && target == Target::Codex;
                 if target == Target::Opencode {
                     self.target(Target::Tui, &dir);
                 }
@@ -449,7 +451,8 @@ impl Installer {
         let Some(action) = action.flatten() else {
             return false;
         };
-        if !self.removing && !matches!(target, Target::Codex | Target::Agy) {
+        // agy has no setting for its directory, so uninstall always finds it.
+        if !self.removing && target != Target::Agy {
             self.manifest.remember(target.agent(), dir);
         }
         action != Action::Present

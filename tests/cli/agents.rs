@@ -1035,3 +1035,43 @@ fn ids_are_whole_words() {
         assert_eq!(displayed(&sb, &cmd), cmd);
     }
 }
+
+// Sandboxed agents run their hooks inside the sandbox, where macOS refuses to start ps.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_sandboxed_agent_is_recorded() {
+    let sb = Sandbox::new();
+    let sandbox = |program: &str| {
+        let mut cmd = sb.command("/usr/bin/sandbox-exec");
+        cmd.args(["-p", "(version 1)(allow default)", program]);
+        cmd
+    };
+    // A sandbox cannot start another one.
+    if sandbox("/usr/bin/true").run().code != 0 {
+        return;
+    }
+    assert_ne!(sandbox("/bin/ps").run().code, 0);
+    symlink("/bin/zsh", sb.bin.join("pi")).unwrap();
+    write(sb.home.join("payload"), payload(A).to_string());
+    // Leave the test's own process tree: it may itself run under an agent.
+    let agent = r#"zmodload zsh/system
+while (( sysparams[ppid] != 1 )) { sleep 0.01 }
+"$0" hook pi start < payload
+: > reported"#;
+    let detach = r#"sandbox-exec -p "(version 1)(allow default)" "$0" -fc "$1" "$2" &"#;
+    sb.command("/bin/sh")
+        .args(["-c", detach])
+        .arg(sb.bin.join("pi"))
+        .arg(agent)
+        .arg(&sb.core)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    wait_for(|| sb.home.join("reported").exists());
+    let rows = sb.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][5..7], ["pi", A]);
+    assert!(!sb.state.join(".hook-log").exists());
+}

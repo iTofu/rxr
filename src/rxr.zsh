@@ -23,6 +23,10 @@ typeset -g _rxr_dir=${${${XDG_STATE_HOME-}:#[^/]*}:-$HOME/.local/state}/rxr
 typeset -g _rxr_file=$_rxr_dir/${REX_BLOCK#block:}
 typeset -g _rxr_lockf=$_rxr_dir/.lock-${REX_BLOCK#block:}   # shared with storage::lock_pane
 typeset -g _rxr_lockfd=
+# zsh 5.9 can retry a taken lock sooner than once a second: rxr-core holds it for a few
+# milliseconds, and the prompt should not wait out the rest
+typeset -ga _rxr_lockwait=(-t 1)
+[[ $ZSH_VERSION == (5.<9->|<6->.)* ]] && _rxr_lockwait+=(-i 0.01)
 # :a, not :A: through Homebrew's opt/rxr symlink, so `brew upgrade` (which deletes the old
 # version's directory) does not pull rxr-core away from a shell that is already open
 typeset -g _rxr_bin=${${(%):-%x}:a:h}/rxr-core
@@ -93,7 +97,7 @@ _rxr_lock() {
   if [[ ! -e $_rxr_lockf ]]; then                   # zsystem flock opens, never creates
     _rxr_mkdir && sysopen -w -o creat -m 600 -u fd $_rxr_lockf 2>/dev/null && exec {fd}>&-
   fi
-  zsystem flock -t 1 -f _rxr_lockfd $_rxr_lockf 2>/dev/null || _rxr_lockfd=
+  zsystem flock $_rxr_lockwait -f _rxr_lockfd $_rxr_lockf 2>/dev/null || _rxr_lockfd=
   return 0
 }
 _rxr_unlock() {
@@ -240,18 +244,13 @@ _rxr_boot_once() {
   _rxr_boot_check
 }
 
-# A new shell in a pane whose last recorded command belongs to a shell that is
-# gone: Rex Server restarted (or the Mac did) and restored this pane.
+# A new shell in a pane with a record. rxr-core tells whether the shell that wrote the last
+# entry is gone: then Rex Server restarted (or the Mac did) and restored this pane. A live
+# PID alone proves nothing, since after a reboot another process often has it.
 _rxr_boot_check() {
   emulate -L zsh
-  _rxr_read && (( $#_rxr_lines )) || return
-  local -a f=( "${(@ps:\t:)_rxr_lines[-1]}" )
-  if [[ $f[8] == $$ ]]; then                        # exec zsh (typed), or a Rex restore
-    # what this pid ran before the exec is over, and the pane is alive: not interrupted
-    [[ $f[1] == <->.<-> && $f[4] == run ]] && _rxr_finish $f[1] -
-    return
-  fi
-  [[ $f[8] == <-> ]] && kill -0 $f[8] 2>/dev/null && return   # nested shell
+  [[ -s $_rxr_file ]] || return 0
+  local -x RXR_SPID=$$
   _rxr_apply boot
 }
 

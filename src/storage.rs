@@ -91,7 +91,12 @@ pub fn atomic(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     tmp.write_all(data)?;
     tmp.as_file()
         .set_permissions(Permissions::from_mode(mode))?;
-    tmp.as_file().sync_all()?;
+    // sync_all() also flushes the drive's own cache on macOS (F_FULLFSYNC), which takes
+    // milliseconds while a prompt or an agent waits. The old file survives either way.
+    // SAFETY: the descriptor stays open for the call.
+    if unsafe { libc::fsync(tmp.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
@@ -318,20 +323,36 @@ pub fn all_panes(unmerged: bool) -> Panes {
     let Ok(files) = fs::read_dir(state_dir()) else {
         return vec![];
     };
-    let mut panes = vec![];
-    for file in files.flatten() {
-        let Some(name) = file
-            .file_name()
-            .to_str()
-            .filter(|s| identifier(s))
-            .map(str::to_owned)
-        else {
-            continue;
-        };
-        if file.file_type().is_ok_and(|ty| ty.is_file()) {
-            let read = if unmerged { raw_rows } else { load };
-            panes.push((format!("block:{name}"), read(&file.path())));
-        }
+    let files: Vec<_> = files
+        .flatten()
+        .filter(|file| file.file_type().is_ok_and(|ty| ty.is_file()))
+        .filter_map(|file| {
+            let name = file.file_name();
+            let name = name.to_str().filter(|s| identifier(s))?;
+            Some((format!("block:{name}"), file.path()))
+        })
+        .collect();
+    let read = if unmerged { raw_rows } else { load };
+    // Closed panes stay for 90 days, so there can be thousands of these small files.
+    // Opening them is the slow part.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let size = files.len().div_ceil(threads).max(64);
+    let scan = |part: &[(String, PathBuf)]| -> Panes {
+        part.iter()
+            .map(|(block, path)| (block.clone(), read(path)))
+            .collect()
+    };
+    if files.len() <= size {
+        return scan(&files);
     }
-    panes
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = files
+            .chunks(size)
+            .map(|part| scope.spawn(|| scan(part)))
+            .collect();
+        parts
+            .into_iter()
+            .flat_map(|part| part.join().expect("reading history cannot panic"))
+            .collect()
+    })
 }

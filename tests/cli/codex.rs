@@ -61,7 +61,10 @@ case "$1:$2:$4" in
         );
         let mut table = String::new();
         let mut args = String::new();
-        let mut ids = String::new();
+        // The shells of the recorded panes are gone. Real processes may have their PIDs.
+        let mut ids = String::from(
+            "501 ttys001 Fri Dec 18 10:00:00 2026\n502 ttys001 Fri Dec 18 10:00:00 2026\n",
+        );
         let mut dirs = String::new();
         for &(slot, tty, argv, cwd) in clients {
             let pid = self.pid(slot);

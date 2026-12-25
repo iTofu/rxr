@@ -3,6 +3,7 @@ use crate::storage::valid_uuid;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::ffi::CString;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
@@ -10,7 +11,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+mod darwin;
+
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+// RXR_PROCESS_TOOLS=1 runs ps and lsof on macOS too, as on other systems. The
+// tests describe process tables with stand-ins for both.
+#[cfg(target_os = "macos")]
+fn native() -> bool {
+    env::var_os("RXR_PROCESS_TOOLS").is_none()
+}
 
 pub fn run(program: &str, args: &[&str], timeout: Duration) -> io::Result<Output> {
     capture(Command::new(program).args(args), timeout)
@@ -131,6 +142,10 @@ fn codex_probe(command: &mut Command, timeout: Duration) -> String {
 }
 
 pub fn ps(pid: i32, col: &str) -> String {
+    #[cfg(target_os = "macos")]
+    if native() {
+        return darwin::ps(&[pid], col).trim().to_owned();
+    }
     match run("ps", &["-o", col, "-p", &pid.to_string()], PROBE_TIMEOUT) {
         Ok(result) => String::from_utf8_lossy(&result.stdout).trim().to_owned(),
         Err(error) => {
@@ -350,6 +365,10 @@ pub fn codex_role(path: &str) -> &'static str {
 }
 
 pub fn codex_clis() -> Vec<i32> {
+    #[cfg(target_os = "macos")]
+    if native() {
+        return cli_pids(&darwin::ps(&darwin::named("codex"), "pid=,comm="), true);
+    }
     let darwin = cfg!(target_os = "macos");
     let table = codex_probe(&mut cli_command(darwin), Duration::from_secs(5));
     cli_pids(&table, darwin)
@@ -532,15 +551,24 @@ fn pid_list(pids: &[i32]) -> String {
         .join(",")
 }
 
-pub fn codex_tuis(pids: &[i32]) -> HashMap<i32, Vec<String>> {
+/// Lines of PID, terminal and command line.
+pub fn command_lines(pids: &[i32]) -> String {
+    const COLUMNS: &str = "pid=,tty=,args=";
     if pids.is_empty() {
-        return HashMap::new();
+        return String::new();
     }
-    let table = codex_probe(
-        Command::new("ps").args(["-o", "pid=,tty=,args=", "-p", &pid_list(pids)]),
+    #[cfg(target_os = "macos")]
+    if native() {
+        return darwin::ps(pids, COLUMNS);
+    }
+    codex_probe(
+        Command::new("ps").args(["-o", COLUMNS, "-p", &pid_list(pids)]),
         PROBE_TIMEOUT,
-    );
-    parse_tuis(&table)
+    )
+}
+
+pub fn codex_tuis(pids: &[i32]) -> HashMap<i32, Vec<String>> {
+    parse_tuis(&command_lines(pids))
 }
 
 fn parse_tuis(table: &str) -> HashMap<i32, Vec<String>> {
@@ -574,18 +602,52 @@ pub fn process_identities(pids: &[i32]) -> HashMap<i32, String> {
     if pids.is_empty() {
         return HashMap::new();
     }
+    #[cfg(target_os = "macos")]
+    if native() {
+        return parse_identities(&darwin::ps(pids, IDENTITY));
+    }
     parse_identities(&codex_probe(&mut identity_command(pids), PROBE_TIMEOUT))
+}
+
+const IDENTITY: &str = "pid=,tty=,lstart=";
+
+// Seconds since the epoch, from the UTC start time that ends an identity.
+fn start_time(identity: &str) -> Option<u64> {
+    let (_, date) = identity.split_once(' ')?;
+    let date = CString::new(date).ok()?;
+    // SAFETY: strptime fills the zeroed tm from two NUL-terminated strings.
+    let seconds = unsafe {
+        let mut time: libc::tm = std::mem::zeroed();
+        if libc::strptime(date.as_ptr(), c"%a %b %d %H:%M:%S %Y".as_ptr(), &mut time).is_null() {
+            return None;
+        }
+        libc::timegm(&mut time)
+    };
+    u64::try_from(seconds).ok()
+}
+
+/// Whether this can still be the process that was here at `time`. After a reboot
+/// another one often has the same PID.
+pub fn same_process(pid: i32, time: u64) -> bool {
+    // Linux derives the start time from the boot time, which moves when the clock is set.
+    // Taking a live process for a dead one is the worse mistake: allow a minute.
+    const SLACK: u64 = 60;
+    // Not alive(): a process we may not signal is not the user's shell or agent.
+    pid > 1
+        && unsafe { libc::kill(pid, 0) } == 0
+        && process_identities(&[pid])
+            .get(&pid)
+            .and_then(|identity| start_time(identity))
+            .map_or(true, |start| start <= time.saturating_add(SLACK))
 }
 
 fn identity_command(pids: &[i32]) -> Command {
     // Keep persisted identities stable across time zones and locales. No argv.
     let mut command = Command::new("ps");
-    command.env("LC_ALL", "C").env("TZ", "UTC").args([
-        "-o",
-        "pid=,tty=,lstart=",
-        "-p",
-        &pid_list(pids),
-    ]);
+    command
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .args(["-o", IDENTITY, "-p", &pid_list(pids)]);
     command
 }
 
@@ -604,6 +666,13 @@ fn parse_identities(table: &str) -> HashMap<i32, String> {
 pub fn cwds(pids: &[i32]) -> HashMap<i32, String> {
     if pids.is_empty() {
         return HashMap::new();
+    }
+    #[cfg(target_os = "macos")]
+    if native() {
+        return pids
+            .iter()
+            .filter_map(|&pid| Some((pid, realpath(&darwin::cwd(pid)?))))
+            .collect();
     }
     let fields = codex_probe(&mut cwd_command(pids), PROBE_TIMEOUT);
     let mut dirs = HashMap::new();
@@ -631,13 +700,19 @@ pub fn lsof_pids(program: &str, paths: &[PathBuf]) -> HashSet<i32> {
     if paths.is_empty() {
         return HashSet::new();
     }
+    // A Codex reader may just be browsing history. Any agy handle counts.
+    let writers_only = program == "codex";
+    #[cfg(target_os = "macos")]
+    if native() {
+        return darwin::holders(program, &paths, writers_only);
+    }
     let Ok(output) = capture(
         &mut holder_command(program, &paths),
         Duration::from_secs(10),
     ) else {
         return HashSet::new();
     };
-    holders(program, &String::from_utf8_lossy(&output.stdout))
+    holders(&String::from_utf8_lossy(&output.stdout), writers_only)
 }
 
 fn holder_command(program: &str, paths: &[&PathBuf]) -> Command {
@@ -649,15 +724,14 @@ fn holder_command(program: &str, paths: &[&PathBuf]) -> Command {
     command
 }
 
-fn holders(program: &str, fields: &str) -> HashSet<i32> {
+fn holders(fields: &str, writers_only: bool) -> HashSet<i32> {
     let mut pids = HashSet::new();
     let mut current = None;
     for line in fields.lines() {
         if let Some(pid) = line.strip_prefix('p') {
             current = pid.parse().ok().filter(|&id| id > 0);
         } else if let Some(pid) = current {
-            // A Codex reader may just be browsing history. Any agy handle counts.
-            if line.starts_with('a') && (program != "codex" || line != "ar") {
+            if line.starts_with('a') && !(writers_only && line == "ar") {
                 pids.insert(pid);
             }
         }
@@ -894,8 +968,8 @@ mod tests {
     #[test]
     fn lsof_readers_do_not_hold_codex_history() {
         let fields = "p101\nf3\nar\np202\nf4\nar\nf5\nau\np303\nf8\naw\n";
-        assert_eq!(holders("codex", fields), HashSet::from([202, 303]));
-        assert_eq!(holders("agy", fields), HashSet::from([101, 202, 303]));
+        assert_eq!(holders(fields, true), HashSet::from([202, 303]));
+        assert_eq!(holders(fields, false), HashSet::from([101, 202, 303]));
         let file = PathBuf::from("/tmp/agent [work].lock");
         let command = holder_command("agy", &[&file]);
         assert_eq!(
@@ -934,6 +1008,25 @@ mod tests {
         assert_eq!(identities.len(), 2);
         assert_eq!(identities[&601], "ttys001 Fri Dec 4 10:00:00 2026");
         assert_eq!(identities[&602], "pts/1 Fri Dec 18 10:00:01 2026");
+    }
+
+    #[test]
+    fn a_reused_pid_is_not_the_same_process() {
+        assert_eq!(
+            start_time("ttys001 Fri Dec 4 10:00:00 2026"),
+            Some(1_796_378_400)
+        );
+        assert_eq!(start_time("?? garbage"), None);
+        let now = crate::storage::now();
+        let mut child = Command::new("/bin/sleep").arg("15").spawn().unwrap();
+        let pid = child.id() as i32;
+        assert!(same_process(pid, now));
+        assert!(same_process(pid, now + 3600));
+        assert!(!same_process(pid, now - 3600));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!same_process(pid, now));
+        assert!(!same_process(1, now));
     }
 
     #[test]

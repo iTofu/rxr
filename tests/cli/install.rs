@@ -1167,15 +1167,21 @@ fn missing_agents_are_skipped_quietly() {
 #[test]
 fn agent_dirs_from_the_environment() {
     let sb = Sandbox::with_xdg(false);
-    let [cop, pi, oc] = ["cop", "pi-agent", "oc"].map(|n| sb.root.join(n));
+    let [codex, cop, pi, oc] = ["codex", "cop", "pi-agent", "oc"].map(|n| sb.root.join(n));
+    mkdir(&codex);
     mkdir(&cop);
     mkdir(&pi);
     write_json(oc.join("tui.json"), json!({"theme":"x"}));
-    sb.install(&[])
+    let r = sb
+        .install(&[])
+        .env("CODEX_HOME", &codex)
         .env("COPILOT_HOME", &cop)
         .env("PI_CODING_AGENT_DIR", &pi)
         .env("OPENCODE_CONFIG_DIR", &oc)
         .ok();
+    contains(&r.out, "run /hooks and approve");
+    contains(&read(codex.join("hooks.json")), "hook codex start");
+    assert!(!sb.home.join(".codex").exists());
     assert!(
         cop.join("hooks/rxr.json").is_file()
             && pi.join("extensions/rxr.ts").is_file()
@@ -1188,18 +1194,37 @@ fn agent_dirs_from_the_environment() {
     assert!(!sb.home.join(".config/opencode").exists());
     assert_eq!(
         read_json(sb.manifest())["homes"],
-        json!({"copilot":[cop],"pi":[pi],"opencode":[oc],"zsh":[sb.home]})
+        json!({"codex":[codex],"copilot":[cop],"pi":[pi],"opencode":[oc],"zsh":[sb.home]})
     );
     sb.install(&["uninstall"])
         .env("OPENCODE_CONFIG_DIR", sb.root.join("other-oc"))
         .ok();
     assert!(
-        !cop.join("hooks").exists()
+        !codex.join("hooks.json").exists()
+            && !cop.join("hooks").exists()
             && !pi.join("extensions").exists()
             && !oc.join("plugins").exists()
     );
     assert_eq!(read_json(oc.join("tui.json")), json!({"theme":"x"}));
     assert!(!sb.data.exists() && !sb.manifest().exists());
+}
+
+#[test]
+fn uninstall_cleans_the_default_codex_dir_when_codex_home_is_set() {
+    let sb = Sandbox::with_xdg(false);
+    let custom = sb.root.join("codex");
+    let old = sb.home.join(".codex/hooks.json");
+    mkdir(&custom);
+    mkdir(old.parent().unwrap());
+    // 0.3.1 ignored CODEX_HOME and did not record the directory.
+    sb.install(&[]).ok();
+    let mut manifest = read_json(sb.manifest());
+    manifest["homes"].as_object_mut().unwrap().remove("codex");
+    write_json(sb.manifest(), manifest);
+    sb.install(&[]).env("CODEX_HOME", &custom).ok();
+    contains(&read(&old), "hook codex start");
+    sb.install(&["uninstall"]).env("CODEX_HOME", &custom).ok();
+    assert!(!old.exists() && !custom.join("hooks.json").exists());
 }
 
 #[test]

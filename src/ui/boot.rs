@@ -1,6 +1,8 @@
+use std::env;
 use std::io;
 
-use crate::storage::{all_panes, load, lock_pane, pane_file, save, Row};
+use crate::process::same_process;
+use crate::storage::{all_panes, load, lock_pane, now, pane_file, save, valid_block, Row};
 
 use super::{
     clipped_cmd, color, current_pane, display_cmd, display_ids, label_of, name_of, noun, pad,
@@ -8,6 +10,9 @@ use super::{
 };
 
 pub fn boot() -> i32 {
+    if still_open() {
+        return 0;
+    }
     let Some((block, entries)) = current_pane() else {
         return 0;
     };
@@ -92,6 +97,40 @@ pub fn boot() -> i32 {
         println!("Z\t{line}");
     }
     0
+}
+
+/// The shell of the pane's last entry is still there, so nothing was interrupted: this is a
+/// nested shell, or the same shell after `exec zsh` or a restore by Rex.
+fn still_open() -> bool {
+    let Some(block) = env::var("REX_BLOCK").ok().filter(|s| valid_block(s)) else {
+        return false;
+    };
+    let path = pane_file(&block);
+    let rows = load(&path);
+    // The last of the rows from the newest second is the one that ran last.
+    let Some(last) = rows.iter().max_by_key(|row| row.t0) else {
+        return false;
+    };
+    let shell = last.spid.parse();
+    if !shell.is_ok_and(|pid| same_process(pid, last.t0)) {
+        return false;
+    }
+    if last.shell_owned() && last.state == "run" && env::var("RXR_SPID").as_ref() == Ok(&last.spid)
+    {
+        // exec replaced the shell before its precmd could finish this command.
+        let _lock = lock_pane(&path);
+        let mut rows = load(&path);
+        if let Some(row) = rows
+            .iter_mut()
+            .find(|r| r.key == last.key && r.state == "run")
+        {
+            row.t1 = now();
+            row.state = "exit".into();
+            row.code = "-".into();
+            let _ = save(&path, &rows);
+        }
+    }
+    true
 }
 
 fn mark_history(block: &str, last: &Row) -> io::Result<()> {

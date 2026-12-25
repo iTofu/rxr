@@ -90,7 +90,7 @@ $ rxr resume 3f2a9c1e-…  # claude --resume 3f2a9c1e-…
 
 - [Rex](https://www.superlogical.com/rex/docs/installation)，并且 `rex` 命令在 `PATH` 里。rxr 用它显示 `rxr -a` 里的窗格名称，以及每天清理已关闭窗格的记录。
 - Rex 窗格里的 shell 是 zsh。
-- `ps` 和 `lsof`（用来判断会话是否还在运行）。
+- Linux 上需要 `ps` 和 `lsof`（用来判断会话是否还在运行）。macOS 上 rxr 直接向系统查询，不需要它们。
 - 从源码安装需要 Rust 1.80+、Cargo、`make` 和 C 编译器（用来编译内置的 SQLite）。
 - CI 覆盖 macOS、Ubuntu 和 Debian 13 容器。真实 Rex Server 重启接回在 macOS 上验收。
 - 要记 agent 会话，得装了下面任意一个 agent。rxr 往各家自己的配置里加 hook：
@@ -98,7 +98,7 @@ $ rxr resume 3f2a9c1e-…  # claude --resume 3f2a9c1e-…
 | Agent | 配置文件 | Hook 事件 |
 | --- | --- | --- |
 | [Claude Code](https://claude.com/product/claude-code) | `~/.claude/settings.json`（设了 `CLAUDE_CONFIG_DIR` 时是 `$CLAUDE_CONFIG_DIR/settings.json`） | `SessionStart`、`SessionEnd` |
-| [Codex](https://github.com/openai/codex) | `~/.codex/hooks.json` | `SessionStart`、`SessionEnd` |
+| [Codex](https://github.com/openai/codex) | `~/.codex/hooks.json`（设了 `CODEX_HOME` 时是 `$CODEX_HOME/hooks.json`） | `SessionStart`、`SessionEnd` |
 | [Antigravity CLI](https://antigravity.google/cli) | `~/.gemini/config/hooks.json` | `SessionStart`、`PreInvocation` |
 | [Copilot CLI](https://github.com/github/copilot-cli) | `~/.copilot/hooks/rxr.json`（设了 `COPILOT_HOME` 时在它下面），rxr 自己的 hook 文件 | `SessionStart`、`SessionEnd` |
 | [Pi](https://github.com/earendil-works/pi) | `~/.pi/agent/extensions/rxr.ts`（设了 `PI_CODING_AGENT_DIR` 时在它下面），rxr 自己的扩展 | `session_start`、`session_shutdown` |
@@ -220,7 +220,7 @@ rxr config unset lang      # 恢复默认
 - `rxr.zsh` 注册了 zsh 的 `preexec` 和 `precmd`。命令开始前，把它记为「运行中」写进窗格的记录；提示符回来时，补上退出码。
 - agent 的 hook 调用 `rxr-core hook <agent> <start|end>`，记录交互式会话的 ID、进程和启动目录。rxr 跳过子 agent 和批处理任务。核心会把 hook 异常发生的时间和错误类型写入 `.hook-log`。Pi 和 opencode 的上报进程运行超过 3 秒时，插件会终止该进程，等它退出后再发送下一条上报。
 - Rex 用 `REX_BLOCK` 标识窗格。每个窗格的记录保存在 `~/.local/state/rxr/<窗格 ID>`（即 `$XDG_STATE_HOME/rxr`），最多 10 条。普通命令保留最新 3 条和仍在运行的命令。日常记录写入等锁超时后可以继续，接回会话时必须取得所需的锁。
-- 新 shell 出第一个提示符时，如果写下这个窗格最后一条记录的 shell 已经不在了，rxr 就当作发生了重启，显示上面的提示。
+- 新 shell 出第一个提示符时，如果写下这个窗格最后一条记录的 shell 已经不在了，rxr 就当作发生了重启，显示上面的提示。Mac 重启后，别的进程可能占用那个 shell 的 PID，所以 rxr 还会拿进程的启动时间和这条记录核对。
 - 新开的 Rex 交互式 shell 在运行期间会持有私有文件 `.shell-<进程号>` 的锁。即使最后一条命令已被合并或淘汰，rxr 依然能定位窗格。对升级前打开的 shell，rxr 读取原始历史行来判断归属。
 - 每天一次，`rxr-core gc` 向 Rex 查询哪些窗格还在。已关闭窗格的记录，在 rxr 第一次发现它关闭的 90 天后删除。连不上 Rex 时保留窗格历史。每日清理还会移除失效的 shell 标记以及超过 90 天的待确认记录，这两项可以离线完成。
 
@@ -254,7 +254,7 @@ make uninstall
 想先预览卸载会改哪些地方，先运行 `make build`，再运行 `target/release/rxr-core install uninstall --dry-run`。
 
 - `make uninstall` 会删掉安装时复制过去的三个运行文件、`~/.zshrc` 里那一行、rxr 自己的 hook handler 和 opencode 的 `plugin` 条目，以及 rxr 自己的文件（Copilot CLI 的 `hooks/rxr.json`、Pi 的 `extensions/rxr.ts`、opencode 的 `plugins/rxr/tui.ts`）。由安装新建、删完变空的配置文件和目录也会一并删掉。
-- 卸载时，rxr 会检查 Claude Code、zsh、Copilot CLI、Pi 和 opencode 的当前目录及安装清单记录的旧目录。修改 `CLAUDE_CONFIG_DIR` 或 `ZDOTDIR` 后，请在新环境中重新运行 `rxr setup` 或 `make install`。对 0.1.2 之前的安装，只有安装器当时新建了 `settings.json` 或 `.zshrc`，才能从旧清单找回对应目录。若原文件早已存在且旧目录未被记录，请检查其中是否还留有 rxr 条目。
+- 卸载时，rxr 会检查 Claude Code、Codex、zsh、Copilot CLI、Pi 和 opencode 的当前目录及安装清单记录的旧目录。修改 `CLAUDE_CONFIG_DIR` 或 `ZDOTDIR` 后，请在新环境中重新运行 `rxr setup` 或 `make install`。对 0.1.2 之前的安装，只有安装器当时新建了 `settings.json` 或 `.zshrc`，才能从旧清单找回对应目录。若原文件早已存在且旧目录未被记录，请检查其中是否还留有 rxr 条目。
 - 安装清单无法读取或格式错误时，安装、设置和卸载会停止，修复清单后可重试。卸载会跳过并列出其他工具写入的同名文件。安装前已有的 opencode `plugin` 列表即使清空也会保留。
 - 某个配置文件清理不了（比如不是合法的 JSON）时，卸载会列出它、保留复制过去的文件并以失败退出。自己删掉其中 rxr 的条目，再运行一次卸载。
 - 记录和配置备份留在 `~/.local/state/rxr/`，卸载时会打印它们的位置；不想要就自己删掉这个目录。

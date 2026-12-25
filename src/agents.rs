@@ -189,6 +189,10 @@ pub fn claude_dir() -> PathBuf {
     xdg("CLAUDE_CONFIG_DIR", ".claude")
 }
 
+pub fn codex_home() -> PathBuf {
+    xdg("CODEX_HOME", ".codex")
+}
+
 // Like a single '*' in glob: skip dotfiles, keep the root literal.
 fn children(root: &Path) -> impl Iterator<Item = PathBuf> {
     fs::read_dir(root)
@@ -259,7 +263,7 @@ pub fn codex_files(sid: &str) -> Vec<PathBuf> {
     if !valid_sid(sid) {
         return Vec::new();
     }
-    let base = home().join(".codex");
+    let base = codex_home();
     let days = children(&base.join("sessions"))
         .flat_map(|year| children(&year))
         .flat_map(|month| children(&month));

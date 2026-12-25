@@ -10,7 +10,7 @@ use regex::Regex;
 use unicode_width::UnicodeWidthChar;
 
 use crate::agents::{agent, native_argv, stored, words_of, AGENTS};
-use crate::process::{agent_of, alive, proc_info};
+use crate::process::{agent_of, proc_info, same_process};
 use crate::storage::{all_panes, home, load, pane_file, state_dir, valid_block, Panes, Row};
 use crate::{hooks, pending};
 
@@ -246,7 +246,7 @@ fn running_agent(row: &Row) -> bool {
     let Ok(pid) = row.apid.parse() else {
         return false;
     };
-    if !alive(pid) {
+    if !same_process(pid, row.t1) {
         return false;
     }
     proc_info(pid).is_some_and(|(_, base, _)| {
@@ -259,7 +259,10 @@ fn state_label(row: &Row) -> (&'static str, u8) {
     if matches!(state, "run" | "unk") && row.kind != "cmd" && running_agent(row) {
         return (tr("running", "运行中"), YELLOW);
     }
-    if state == "run" && row.apid == "-" && row.spid.parse().is_ok_and(alive) {
+    if state == "run"
+        && row.apid == "-"
+        && row.spid.parse().is_ok_and(|pid| same_process(pid, row.t0))
+    {
         return (tr("running", "运行中"), YELLOW);
     }
     match state {

@@ -1,11 +1,11 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::time::Duration;
 
 use crate::agents::{agy_dir, claude_dir, codex_files};
 use crate::process::{
-    agent_of, alive, codex_clis, codex_positionals, codex_role, cwds, lsof_pids, proc_info, ps, run,
+    agent_of, alive, codex_clis, codex_positionals, codex_role, command_lines, cwds, lsof_pids,
+    proc_info, ps, same_process,
 };
 use crate::storage::{Panes, Row};
 use crate::ui::{label_of, safe, zh};
@@ -54,21 +54,9 @@ fn codex_resuming(sid: &str) -> HashSet<i32> {
         return HashSet::new();
     }
     // Unlike hook attribution, a remote exec must not hide a resume in another TTY.
-    let list = pids
-        .iter()
-        .map(i32::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    let Ok(output) = run(
-        "ps",
-        &["-o", "pid=,tty=,args=", "-p", &list],
-        Duration::from_secs(3),
-    ) else {
-        return HashSet::new();
-    };
     let mut matches = HashSet::new();
     let mut ambiguous = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in command_lines(&pids).lines() {
         let mut fields = line.split_whitespace();
         let Some(pid) = fields.next().and_then(|s| s.parse::<i32>().ok()) else {
             continue;
@@ -148,7 +136,8 @@ pub(super) fn running(kind: &str, sid: &str, panes: &Panes) -> BTreeSet<i32> {
             && row.spid != me
         {
             // Another shell claimed the session before the agent could report it.
-            if let Some(pid) = row.spid.parse().ok().filter(|&pid| alive(pid)) {
+            let shell = row.spid.parse().ok();
+            if let Some(pid) = shell.filter(|&pid| same_process(pid, row.t0)) {
                 pids.insert(pid);
             }
         }
@@ -158,7 +147,10 @@ pub(super) fn running(kind: &str, sid: &str, panes: &Panes) -> BTreeSet<i32> {
             if row.state == "run" {
                 resumed.remove(&pid); // argv is stale after /new or /resume.
             }
-        } else if matches!(row.state.as_str(), "run" | "unk") && live_agent(pid, kind) {
+        } else if matches!(row.state.as_str(), "run" | "unk")
+            && same_process(pid, row.t1)
+            && live_agent(pid, kind)
+        {
             pids.insert(pid);
         }
     }
