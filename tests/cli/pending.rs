@@ -62,7 +62,7 @@ case "$2" in
         echo "$CLIENT $CLIENT_TTY /bin/codex private-prompt"
         if [ -n "$SECOND" ]; then echo "$SECOND ttys002 /bin/codex"; fi ;;
     pid=,tty=,lstart=)
-        touch "$HOME/identity-checked"
+        case ",$4," in *",$CLIENT,"*) touch "$HOME/identity-checked" ;; esac
         if [ -n "$NO_EXEC" ]; then chmod 600 "$NO_EXEC"; fi
         echo "$CLIENT $IDENTITY"
         if [ -n "$SECOND" ]; then echo "$SECOND ttys002 start2"; fi ;;
