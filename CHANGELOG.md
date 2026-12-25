@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 - 2026-12-25
 
 - On macOS, sessions of agents that run in a sandbox are now recorded. macOS
   refuses to start `ps` there, so rxr could not tell which pane they were in.
@@ -12,8 +12,9 @@
   the pane's record at that moment (zsh 5.9 and later).
 - `rxr`, `rxr resume`, the restart banner and the agent hooks respond faster,
   most of all with a long history. On a busy Mac with records of 1,800 panes,
-  the Codex hook went from about 325 ms to 13 ms, and the check before
-  `codex resume` from about 140 ms to 50 ms.
+  the median Codex hook went from 338 ms to 12 ms, the check before
+  `codex resume` from 120 ms to 36 ms, and the one before `claude --resume`
+  from 53 ms to 30 ms.
 - Codex sessions and hooks under `$CODEX_HOME` are supported.
 
 After `brew upgrade rxr`, run `rxr setup`. For a source install, run

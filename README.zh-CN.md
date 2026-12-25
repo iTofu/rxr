@@ -254,7 +254,7 @@ make uninstall
 想先预览卸载会改哪些地方，先运行 `make build`，再运行 `target/release/rxr-core install uninstall --dry-run`。
 
 - `make uninstall` 会删掉安装时复制过去的三个运行文件、`~/.zshrc` 里那一行、rxr 自己的 hook handler 和 opencode 的 `plugin` 条目，以及 rxr 自己的文件（Copilot CLI 的 `hooks/rxr.json`、Pi 的 `extensions/rxr.ts`、opencode 的 `plugins/rxr/tui.ts`）。由安装新建、删完变空的配置文件和目录也会一并删掉。
-- 卸载时，rxr 会检查 Claude Code、Codex、zsh、Copilot CLI、Pi 和 opencode 的当前目录及安装清单记录的旧目录。修改 `CLAUDE_CONFIG_DIR` 或 `ZDOTDIR` 后，请在新环境中重新运行 `rxr setup` 或 `make install`。对 0.1.2 之前的安装，只有安装器当时新建了 `settings.json` 或 `.zshrc`，才能从旧清单找回对应目录。若原文件早已存在且旧目录未被记录，请检查其中是否还留有 rxr 条目。
+- 卸载时，rxr 会检查 Claude Code、Codex、zsh、Copilot CLI、Pi 和 opencode 的当前目录及安装清单记录的旧目录。修改 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` 或 `ZDOTDIR` 后，请在新环境中重新运行 `rxr setup` 或 `make install`。对 0.1.2 之前的安装，只有安装器当时新建了 `settings.json` 或 `.zshrc`，才能从旧清单找回对应目录。若原文件早已存在且旧目录未被记录，请检查其中是否还留有 rxr 条目。
 - 安装清单无法读取或格式错误时，安装、设置和卸载会停止，修复清单后可重试。卸载会跳过并列出其他工具写入的同名文件。安装前已有的 opencode `plugin` 列表即使清空也会保留。
 - 某个配置文件清理不了（比如不是合法的 JSON）时，卸载会列出它、保留复制过去的文件并以失败退出。自己删掉其中 rxr 的条目，再运行一次卸载。
 - 记录和配置备份留在 `~/.local/state/rxr/`，卸载时会打印它们的位置；不想要就自己删掉这个目录。
