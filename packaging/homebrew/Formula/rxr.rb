@@ -4,8 +4,8 @@
 class Rxr < Formula
   desc "Resume the agent sessions of Rex terminal panes after a Rex Server restart"
   homepage "https://github.com/iTofu/rxr"
-  url "https://github.com/iTofu/rxr/archive/refs/tags/v0.3.1.tar.gz"
-  sha256 "57d11b718474127cdb274416a8809c5f7513de72f52c9b7e8f17a99007d682ce"
+  url "https://github.com/iTofu/rxr/archive/refs/tags/v0.3.2.tar.gz"
+  sha256 "c904b9d3e17cbec8c1b355c1e3b65eeae88ca3d312acbd867721818e9b64e8ef"
   license "MIT"
 
   depends_on "rust" => :build
